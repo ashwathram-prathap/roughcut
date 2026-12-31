@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""Rough-cut kit from one talking clip: MP4 copy, takes, silences cut for DaVinci Resolve, captions, next.md.
+
+./roughcut CLIP [--script FILE] [--out DIR]
+./roughcut DIR --use 1a 2b 3a      the final cut and its captions, from the takes chosen in DIR/takes.md, in that order
+FILE has one spoken line per text line; blank lines and # headings are ignored. Without it, repeated
+sentences are grouped as takes. DIR must not exist yet (default <clip>-rough in the current folder). The clip is only read.
+All times are whole frames of the MP4 copy. `keep` is the list of (start, stop) frames left in the cut."""
+import argparse, array, copy as copies, json, math, os, re, shutil, subprocess, sys, tempfile
+import xml.etree.ElementTree as ET
+from datetime import datetime
+from difflib import SequenceMatcher
+from fractions import Fraction as F
+from pathlib import Path
+MODEL = Path(os.environ.get("WHISPER_MODEL") or Path.home()/"Models/whisper/ggml-base.en.bin").expanduser()
+RATES = [F(24000, 1001), F(24), F(25), F(30000, 1001), F(30), F(50), F(60000, 1001), F(60)]
+LEAD = 0.3          # seconds of silence put before each phrase; whisper misses words at the very start
+PAUSE = 0.3         # removed gap that starts a new phrase (about 0.7 s of real silence)
+SENTENCE_END = re.compile(r"[.?!][\"')]*$")
+NUMBERS = {w: str(n) for n, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty".split())}
+NUMBERS |= {w: str(n) for n, w in zip(range(30, 100, 10), "thirty forty fifty sixty seventy eighty ninety".split())}
+
+def run(tool, *args):
+    r = subprocess.run([tool, *map(str, args)], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
+    if r.returncode: raise SystemExit(f"{tool} failed: {(r.stderr or r.stdout).strip()[-600:]}")
+    return r.stdout
+
+def probe(path):
+    return json.loads(run("ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path))
+
+# --- time map (model and proofs: proofs/RoughCut.lean) ---
+def new_time(t, keep):
+    """Frame t of the clip, as a frame of the cut: how much was kept before it."""
+    return sum(max(0, min(t, b) - a) for a, b in keep)
+
+def gaps(keep, total):
+    """What was removed."""
+    out, at = [], 0
+    for a, b in keep:
+        if a > at: out.append((at, a))
+        at = b
+    return out + ([(at, total)] if total > at else [])
+
+# --- steps ---
+def make_copy(clip, dest):
+    """Constant frame rate MP4 with sound and picture both starting at 0. Returns fps, frames, notes."""
+    # aac_at, not aac: ffmpeg 9.1's own encoder never finishes on a pure mono tone at 192k
+    streams = probe(clip)["streams"]
+    video = next((s for s in streams if s["codec_type"] == "video"), None)
+    if not video or not any(s["codec_type"] == "audio" for s in streams): raise SystemExit("The clip needs both picture and sound.")
+    named, average = (F(video[k]) if not video[k].endswith("/0") else F(0) for k in ("r_frame_rate", "avg_frame_rate"))
+    fps = named if named in RATES else min(RATES, key=lambda r: abs(r - (average or named)))
+    run("ffmpeg", "-v", "error", "-n", "-i", clip, "-map", "0:v:0", "-map", "0:a:0", "-dn",
+        "-vf", f"fps={fps}:start_time=0,scale=-2:'min(1920,ih)'", "-af", "aresample=async=1:first_pts=0",
+        "-c:v", "libx264", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac_at", "-b:a", "192k", "-movflags", "+faststart", dest)
+    made = next(s for s in probe(dest)["streams"] if s["codec_type"] == "video")
+    notes = []
+    if fps != 30: notes.append(f"The clip is {float(fps):.2f} fps. Set the editing timeline to match before importing.")
+    if video.get("color_transfer") in ("arib-std-b67", "smpte2084"): notes.append("The clip is HDR and the copy is 8-bit. Check that the colour looks right.")
+    return fps, int(made["nb_frames"]), notes
+
+def threshold(copy):
+    """How loud counts as speech: auto-editor's usual 4%, less for a quiet clip, or it cuts into the words."""
+    levels = sorted(float(x) for x in run("auto-editor", "levels", copy, "--no-cache").split() if x[0].isdigit())
+    loud = levels[int(.98 * len(levels))] if levels else 0          # not the peak, which could be one click
+    if loud < .002: raise SystemExit("The clip is silent, or far too quiet to use.")
+    return .04 * min(1, loud / .5), ["The recording is quiet. Raise the voice in the mix, and check no words were clipped at the cuts."] if loud < .15 else []
+
+def read_cut(path, fps, total):
+    """The kept sections, read from the timeline file itself so everything else matches it."""
+    frame = lambda s: F(s.rstrip("s")) * fps
+    keep, at = [], 0
+    for c in ET.parse(path).getroot().iter("asset-clip"):
+        offset, start, length = (frame(c.get(k, "0s")) for k in ("offset", "start", "duration"))
+        if any(x.denominator != 1 for x in (offset, start, length)) or offset != at or start < (keep[-1][1] if keep else 0) or length < 1 or start + length > total:
+            raise SystemExit("The auto-editor timeline is not a plain list of cuts, so nothing can be timed to it.")
+        keep.append((int(start), int(start + length))); at += int(length)
+    return keep
+
+def phrases(keep, fps):
+    """Kept sections joined across short pauses."""
+    out = []
+    for a, b in keep:
+        if out and a - out[-1][1] < PAUSE * fps: out[-1] = (out[-1][0], b)
+        else: out.append((a, b))
+    return out
+
+def transcribe(copy, spans, fps):
+    """Words with frame times. Each phrase is heard alone: over a whole clip whisper drops repeated takes."""
+    words = []
+    with tempfile.TemporaryDirectory() as tmp:
+        run("ffmpeg", "-v", "error", "-i", copy, "-vn", "-ac", "1", "-ar", "16000", f"{tmp}/all.wav")
+        files = []
+        for n, (a, b) in enumerate(spans):
+            files.append(f"{tmp}/{n}.wav")
+            run("ffmpeg", "-v", "error", "-ss", float(a / fps), "-t", float((b - a) / fps), "-i", f"{tmp}/all.wav",
+                "-af", f"adelay={int(LEAD * 1000)}:all=1,apad=pad_dur=0.8", files[-1])
+        for at in range(0, len(files), 100):
+            run("whisper-cli", "-m", MODEL, "-l", "en", "-sns", "-ojf", "-np", *files[at:at + 100])
+        for n, (a, b) in enumerate(spans):
+            data = json.loads(Path(files[n] + ".json").read_text(errors="replace"))
+            words += read_words(data, n, a, b, fps)
+    return words
+
+def read_words(data, phrase, a, b, fps):
+    out = []
+    for seg in data["transcription"]:
+        if re.fullmatch(r"\s*[\[(*].*[\])*]\s*", seg["text"]): continue      # [music], (coughs)
+        fresh = True
+        for t in seg["tokens"]:
+            if t["text"].startswith("[_"): continue
+            start, stop = (min(b, max(a, a + round((t["offsets"][k] / 1000 - LEAD) * fps))) for k in ("from", "to"))
+            if fresh or t["text"].startswith(" "): out.append({"text": "", "start": start, "end": stop, "p": 1.0, "phrase": phrase})
+            fresh = False
+            w = out[-1]; w["text"] += t["text"]
+            if re.search(r"\w", t["text"]): w["end"], w["p"] = max(w["end"], stop), min(w["p"], t["p"])
+    for w in out: w["text"] = w["text"].strip().strip('"“”')
+    kept, carry = [], ""
+    for w in out:                                                          # a lone dash or $ joins a neighbour
+        if re.search(r"\w", w["text"]): w["text"] = carry + w["text"]; carry = ""; kept.append(w)
+        elif w["text"] in ("$", "£", "€"): carry = w["text"]
+        elif kept: kept[-1]["text"] += w["text"]
+    return kept
+
+# --- takes ---
+def plain(text):
+    """Words reduced to a comparable form: Twenty dollars, $20 -> 20 dollars."""
+    text = re.sub(r"[$]([\d.,]*\d)", r"\1 dollars", text.lower().replace(".00", "").replace("’", "'")).replace("%", " percent")
+    return [NUMBERS.get(w, w) for w in re.sub(r"(?<=\d),(?=\d)", "", text).replace("'", "").replace("-", " ").translate(str.maketrans(dict.fromkeys(".,?!:;\"“”()*_…—–/", " "))).split()]
+
+def same(a, b, memo={}):
+    if (a, b) not in memo:
+        memo[a, b] = a == b or (min(len(a), len(b)) > 3 and SequenceMatcher(None, a, b, False).ratio() >= .8)
+    return memo[a, b]
+
+def align(said, lines):
+    """Best way to read the spoken words as takes of script lines. Right word +2, wrong, missed or extra word -1,
+    starting a take -3, so a take needs at least 2 right words. Returns (line, first, last, right words)."""
+    script = [(n, w) for n, line in enumerate(lines) for w in line]
+    best, back = [0], []                                  # best score after each word, and how it was reached
+    row = [None] * len(script)
+    for i, word in enumerate(said):
+        new, how, reach, via = [None] * len(script), [None] * len(script), None, None
+        for k, (n, w) in enumerate(script):
+            if k == 0 or script[k - 1][0] != n: reach = None
+            elif row[k - 1] is not None and (reach is None or row[k - 1] >= reach - 1): reach, via = row[k - 1], k - 1
+            elif reach is not None: reach -= 1            # one more script word skipped
+            hit = same(word, w); options = []
+            if hit: options.append((best[i] - 1, "start"))
+            if reach is not None: options.append((reach + (2 if hit else -1), via))
+            if row[k] is not None: options.append((row[k] - 1, k))
+            if options: new[k], how[k] = max(options, key=lambda o: o[0]); how[k] = (how[k], hit and how[k] != k)
+        top = max((k for k in range(len(script)) if new[k] is not None), key=lambda k: new[k], default=None)
+        take = top is not None and new[top] > best[i]
+        best.append(new[top] if take else best[i]); back.append((how, top if take else None)); row = new
+    takes, i = [], len(said) - 1
+    while i >= 0:
+        k = back[i][1]
+        if k is None: i -= 1; continue
+        last, right = i, 0
+        while True:
+            came, hit = back[i][0][k]; right += hit; i -= 1
+            if came == "start": break
+            k = came
+        takes.append((script[k][0], i + 1, last, right))
+    return takes[::-1]
+
+def lines_from_speech(words):
+    """No script: every sentence said, with repeats and false starts folded into the longest version."""
+    pieces = [[]]
+    for i, w in enumerate(words):
+        if i and (w["phrase"] != words[i - 1]["phrase"] or SENTENCE_END.search(words[i - 1]["text"])): pieces.append([])
+        pieces[-1].append(w["text"])
+    lines = []
+    for at, piece in sorted(enumerate(pieces), key=lambda x: -len(x[1])):
+        said = plain(" ".join(piece))
+        shared = lambda line: sum(m.size for m in SequenceMatcher(None, said, plain(line), False).get_matching_blocks())
+        if len(said) > 1 and not any(shared(line) >= .7 * len(said) for _, line in lines): lines.append((at, " ".join(piece)))
+    return [line for _, line in sorted(lines)]
+
+def find_takes(words, lines, fps):
+    """{line number: takes, best first}, and the words that matched no line."""
+    said, owner = [], []
+    for i, w in enumerate(words):
+        for p in plain(w["text"]): said.append(p); owner.append(i)
+    script = [plain(line) for line in lines]
+    out, used = {n: [] for n in range(len(lines))}, set()
+    for n, first, last, right in align(said, script):
+        a, b = owner[first], owner[last]; ws = words[a:b + 1]; used |= set(range(a, b + 1))
+        pause = max([(y["start"] - x["end"]) / fps for x, y in zip(ws, ws[1:])], default=0)
+        out[n].append({"first": a, "last": b, "start": ws[0]["start"], "end": ws[-1]["end"], "text": " ".join(w["text"] for w in ws),
+                       "missed": len(script[n]) - right, "extra": last - first + 1 - right, "pause": float(pause), "p": sum(w["p"] for w in ws) / len(ws)})
+    for takes in out.values():                            # fewest wrong words, shortest stall, clearest, latest
+        takes.sort(key=lambda t: (t["missed"] + t["extra"], round(t["pause"] * 2), -round(t["p"], 1), -t["start"]))
+    return out, [w for i, w in enumerate(words) if i not in used]
+
+def suggested(takes):
+    """The best 2, and a third if it is as clean as the second."""
+    wrong = [t["missed"] + t["extra"] for t in takes]
+    return takes[:3] if len(takes) > 2 and wrong[2] <= wrong[1] else takes[:2]
+
+# --- captions ---
+def captions(words, keep, fps):
+    """(start, end, text) in frames of the cut, 2 or 3 words each. Only a one-word sentence stands alone."""
+    groups = [[]]
+    for i, w in enumerate(words):
+        if i and (w["phrase"] != words[i - 1]["phrase"] or SENTENCE_END.search(words[i - 1]["text"])): groups.append([])
+        groups[-1].append(w)
+    chunks = []
+    for g in groups:
+        k = -(-len(g) // 3)
+        for j in range(k): chunks.append(g[j * len(g) // k:(j + 1) * len(g) // k])
+    total, n = sum(b - a for a, b in keep), len(chunks)
+    if n > total: raise SystemExit("More captions than frames.")
+    starts = []
+    for i, c in enumerate(chunks):                        # each starts at least a frame after the last, inside the cut
+        at = max(new_time(c[0]["start"], keep), starts[-1] + 1 if starts else 0)
+        starts.append(min(at, total - (n - i)))
+    ends = [min(max(new_time(c[-1]["end"], keep), s + round(.3 * fps)), after) for c, s, after in zip(chunks, starts, starts[1:] + [total])]
+    return [(s, e, " ".join(w["text"] for w in c)) for s, e, c in zip(starts, ends, chunks)]
+
+def srt(caps, fps):
+    def stamp(f):
+        ms = round(f * 1000 / fps); return f"{ms // 3600000:02}:{ms // 60000 % 60:02}:{ms // 1000 % 60:02},{ms % 1000:03}"
+    return "\n".join(f"{i}\n{stamp(a)} --> {stamp(b)}\n{text}\n" for i, (a, b, text) in enumerate(caps, 1))
+
+# --- chosen takes ---
+def label(line, take):
+    """1a is the first take listed under line 1. After z comes aa."""
+    name, take = "", take + 1
+    while take: take, r = divmod(take - 1, 26); name = chr(97 + r) + name
+    return f"{line + 1}{name}"
+
+def loudness(copy, fps, total):
+    """How loud each frame's sound is, in whole dB."""
+    wav = subprocess.run(["ffmpeg", "-v", "error", "-i", copy, "-vn", "-ac", "1", "-ar", "48000", "-f", "s16le", "-"], capture_output=True, check=True).stdout
+    sound, out = array.array("h", wav[:len(wav) // 2 * 2]), []
+    for f in range(total):
+        part = sound[int(f * 48000 / fps):int((f + 1) * 48000 / fps)]
+        out.append(round(20 * math.log10(max(1, math.sqrt(sum(x * x for x in part) / max(1, len(part)))) / 32768)))
+    return out
+
+def join(a, b, loud, fps):
+    """Where to cut between two words said in one breath: the quietest frame within a quarter second of halfway, and never past
+    the middle of either word. Whisper's word times are a few frames out, so plain halfway can land inside a word."""
+    half, near = (a["end"] + b["start"]) // 2, int(fps / 4)
+    lo, hi = max((a["start"] + a["end"]) // 2, half - near), min((b["start"] + b["end"]) // 2, half + near, len(loud) - 1)
+    return min(range(lo, hi + 1), key=lambda f: (loud[f], abs(f - half)), default=half)
+
+def take_ends(words, spans, loud, fps, first, last):
+    """Frames of the clip a take runs between: out to the phrase's own edge, or to the join with a neighbouring word that is not in the take."""
+    a, b = words[first], words[last]
+    lo, hi = spans[a["phrase"]][0], spans[b["phrase"]][1]
+    if first and words[first - 1]["phrase"] == a["phrase"]: lo = join(words[first - 1], a, loud, fps)
+    if last + 1 < len(words) and words[last + 1]["phrase"] == b["phrase"]: hi = join(b, words[last + 1], loud, fps)
+    return lo, hi
+
+def within(lo, hi, keep):
+    """The part of the cut between two frames of the clip."""
+    return [(max(a, lo), min(b, hi)) for a, b in keep if max(a, lo) < min(b, hi)]
+
+def choose(folder, names):
+    """Writes chosen-N.fcpxml and chosen-N.srt. Nothing in the kit is changed."""
+    try: kit = json.loads((folder/"takes.json").read_text())
+    except FileNotFoundError: raise SystemExit(f"{folder} has no takes.json, so it is not a kit from this version of roughcut. Make the kit again.")
+    if "loud" not in kit: raise SystemExit(f"{folder} was made by an older roughcut. Make the kit again.")
+    fps, keep, words, takes = F(kit["fps"]), [tuple(k) for k in kit["keep"]], kit["words"], kit["takes"]
+    wrong = [n for n in names if n not in takes]
+    if wrong: raise SystemExit(f"No take called {', '.join(wrong)}. The takes are {', '.join(takes)}.")
+    if len(set(names)) < len(names): raise SystemExit("The same take is listed twice.")
+    if read_cut(folder/"cut.fcpxml", fps, kit["total"]) != keep: raise SystemExit("cut.fcpxml was changed after the kit was made, so the takes no longer match it.")
+    spans, clips, caps, at, tight = phrases(keep, fps), [], [], 0, []
+    for n in names:
+        first, last = takes[n]; part = within(*take_ends(words, spans, kit["loud"], fps, first, last), keep)
+        if not part: raise SystemExit(f"Take {n} has no sound left in the cut.")
+        caps += [(a + at, b + at, text) for a, b, text in captions(words[first:last + 1], part, fps)]
+        joined = clips and clips[-1][1] == part[0][0]                         # straight on from the take before: nothing is cut there
+        if joined: tight = [t for t in tight if t[1] != part[0][0]]
+        elif first and words[first - 1]["phrase"] == words[first]["phrase"]: tight.append((f"start of {n}", part[0][0], words[first]["text"]))
+        if last + 1 < len(words) and words[last + 1]["phrase"] == words[last]["phrase"]: tight.append((f"end of {n}", part[-1][1], words[last]["text"]))
+        clips += part; at += sum(b - a for a, b in part)
+    tree = ET.parse(folder/"cut.fcpxml"); root = tree.getroot()
+    spine = next(root.iter("spine")); model = copies.deepcopy(next(spine.iter("asset-clip")))
+    for old in list(spine): spine.remove(old)
+    offset = 0
+    for a, b in clips:
+        c = copies.deepcopy(model); spine.append(c)
+        for k, v in (("offset", offset), ("start", a), ("duration", b - a)): c.set(k, seconds(v, fps))
+        offset += b - a
+    number = 1
+    while any((folder/f"chosen-{number}.{x}").exists() for x in ("fcpxml", "srt")): number += 1
+    cut, text = folder/f"chosen-{number}.fcpxml", folder/f"chosen-{number}.srt"
+    tree.write(cut, encoding="utf-8", xml_declaration=True); text.write_text(srt(caps, fps))
+    print(f"Made {cut}\nand  {text}\n{' '.join(names)}: {len(clips)} clips, {at} frames, {float(at / fps):.2f} s.")
+    for where, f, word in tight: print(f"CHECK BY EAR: the {where} is cut out of unbroken speech at {float(f / fps):.2f} s in the clip. Is all of \"{word}\" there?")
+
+def seconds(frames, fps):
+    x = F(frames) / fps
+    return f"{x.numerator}/{x.denominator}s"
+
+# --- notes ---
+def build(clip, script, out):
+    copy, cut = out/(clip.stem + ".mp4"), out/"cut.fcpxml"
+    fps, total, notes = make_copy(clip, copy)
+    level, quiet = threshold(copy); notes += quiet
+    run("auto-editor", copy, "--edit", f"audio:threshold={level:.5f}", "--cut-out", f"{total},end",   # sound can outlast the picture by a frame
+        "--export", "resolve", "-o", cut, "--no-cache", "-q")
+    keep = read_cut(cut, fps, total)
+    words = transcribe(copy, phrases(keep, fps), fps)
+    clock = lambda f: f"{int(f / fps) // 60}:{float(f / fps) % 60:05.2f}"
+    span = lambda a, b: f"{clock(a)}-{clock(b)} (in cut {clock(new_time(a, keep))}-{clock(new_time(b, keep))})"
+    (out/"transcript.tsv").write_text("start\tend\tcut_start\tcut_end\tsure\tword\n" + "".join(
+        "\t".join(f"{float(x / fps):.3f}" for x in (w["start"], w["end"], new_time(w["start"], keep), new_time(w["end"], keep))) + f"\t{w['p']:.2f}\t{w['text']}\n" for w in words))
+    (out/"captions.srt").write_text(srt(captions(words, keep, fps), fps))
+    lines = script or lines_from_speech(words)
+    takes, other = find_takes(words, lines, fps)
+    page = ["# Takes", "", "Suggestions from the words only. Nobody has judged delivery. Every take is still in the clip and the timeline.",
+            "Lines come from " + ("the script." if script else "the speech itself, as no script was given."), ""]
+    for n, line in enumerate(lines):
+        page.append(f"## {n + 1}. {line}")
+        pick = suggested(takes[n])
+        for k, t in enumerate(takes[n]):
+            about = [f"{x} {t[x]}" for x in ("missed", "extra") if t[x]] + ([f"{t['pause']:.1f} s pause"] if t["pause"] >= 1 else [])
+            page.append(f"- {label(n, k)} {'SUGGESTED ' if t in pick else ''}{span(t['start'], t['end'])}: {t['text']} [{', '.join(about) or 'word for word'}]")
+        page += [] if takes[n] else ["- NO TAKE FOUND"]
+        page.append("")
+    if other:
+        page += ["## Speech that matched no line"]
+        for p in sorted({w["phrase"] for w in other}):
+            ws = [w for w in other if w["phrase"] == p]; page.append(f"- {span(ws[0]['start'], ws[-1]['end'])}: {' '.join(w['text'] for w in ws)}")
+    (out/"takes.json").write_text(json.dumps({"fps": str(fps), "total": total, "keep": keep, "words": words, "loud": loudness(copy, fps, total),
+        "takes": {label(n, k): (t["first"], t["last"]) for n in takes for k, t in enumerate(takes[n])}}))
+    (out/"takes.md").write_text("\n".join(page).rstrip() + "\n")
+
+    removed, silent = gaps(keep, total), [s for n, s in enumerate(phrases(keep, fps)) if not any(w["phrase"] == n for w in words)]
+    choose = [n + 1 for n in takes if len(takes[n]) > 1]; missing = [n + 1 for n in takes if not takes[n]]
+    broken = [n + 1 for n in takes if takes[n] and takes[n][0]["missed"] + takes[n][0]["extra"]]
+    unsure = list(dict.fromkeys(w["text"] for w in words if w["p"] < .6))
+    listed = lambda xs: ", ".join(map(str, xs))
+    ask = [f"Choose a take by ear for line {listed(choose)}." if choose else "",
+           f"No take found for line {listed(missing)}. Film again or drop?" if missing else "",
+           f"Even the best take differs from the script on line {listed(broken)}. See takes.md." if broken and script else "",
+           f"{len(other)} spoken words match no line. Keep or cut? See takes.md." if other else "",
+           f"Whisper was unsure of: {listed(unsure[:20])}{' and more' if len(unsure) > 20 else ''}. Check the spelling in the captions." if unsure else "",
+           f"Sound with no words at {listed(clock(a) + '-' + clock(b) for a, b in silent)}. Noise, or speech whisper missed?" if silent else "",
+           "Restore any pause that was doing a job. Longest removed: " + listed(f"{clock(a)}-{clock(b)}" for a, b in sorted(removed, key=lambda g: g[0] - g[1])[:5]) + "." if removed else "", *notes]
+    kept = sum(b - a for a, b in keep)
+    (out/"next.md").write_text(f"""# Next steps
+
+Made by roughcut on {datetime.now():%Y-%m-%d %H:%M}.
+
+Done: {clock(total)} became {clock(kept)}. {len(removed)} silences removed, {clock(total - kept)} in all. All takes kept, in the order filmed.
+Next: import {cut} and captions.srt into DaVinci Resolve and check both.
+Watch out: the timeline points at the MP4 copy by full path, so do not move this folder first. captions.srt fits this timeline only. Once takes are chosen, run roughcut with this folder and --use 1a 2b ... for the final cut and captions that fit it.
+
+Needs a person:
+""" + "".join(f"- {a}\n" for a in ask if a))
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("clip", type=Path); p.add_argument("--script", type=Path); p.add_argument("--out", type=Path); p.add_argument("--use", nargs="+", metavar="TAKE")
+    a = p.parse_args(); clip = a.clip.expanduser().resolve()
+    if a.use:
+        if not clip.is_dir() or a.script or a.out: p.error("--use needs the kit folder, and no --script or --out")
+        return choose(clip, a.use)
+    if not clip.is_file() or clip.suffix.lower() not in (".mov", ".mp4"): p.error("CLIP must be a MOV or MP4 file")
+    lost = [t for t in ("ffmpeg", "ffprobe", "auto-editor", "whisper-cli") if not shutil.which(t)] + ([] if MODEL.is_file() else [f"the whisper model at {MODEL}"])
+    if lost: raise SystemExit(f"Missing: {', '.join(lost)}. The README says how to install it.")
+    script = None
+    if a.script:
+        script = [x.strip() for x in a.script.expanduser().read_text().splitlines() if x.strip() and not x.lstrip().startswith("#")]
+        if not any(map(plain, script)): p.error("the script has no lines")
+    out = (a.out or Path(clip.stem + "-rough")).expanduser().resolve()
+    try: out.mkdir(parents=True)                          # fails if anything is there, so nothing is overwritten
+    except FileExistsError: raise SystemExit(f"{out} already exists. Nothing was changed. Give a new folder with --out.")
+    try: build(clip, script, out)
+    except BaseException: shutil.rmtree(out); raise       # only the folder made two lines up
+    print(f"Made {out}\n"); print((out/"next.md").read_text())
+
+if __name__ == "__main__": main()
