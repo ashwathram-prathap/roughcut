@@ -46,7 +46,8 @@ them uneven, were cut within a frame of an answer worked out by hand. Every word
 kept in the right place.
 
 **Not checked by the tests:** the import into Resolve, real voices in noisy rooms, and whether the suggested take is the
-best performance. Whisper can mishear words, so read the captions.
+best performance. Nothing checks how wide a caption is on screen, and a cut inside unbroken speech is only warned about.
+Whisper can mishear words, so read the captions.
 
     python3 test_roughcut.py         # about 25 seconds; needs Lean 4 in ~/.elan/bin
     lean proofs/RoughCut.lean
