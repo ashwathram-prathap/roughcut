@@ -1,4 +1,4 @@
-/-! Model of `new_time`, `gaps`, `read_cut`, `phrases`, `captions`, `within` and the joining step of `choose` in roughcut. Times are whole frames, `keep` is the list of
+/-! Model of `new_time`, `gaps`, `read_cut`, `phrases`, `captions`, `within`, `word_times` and the joining step of `choose` in roughcut. Times are whole frames, `keep` is the list of
 (start, stop) sections left in the cut. The first theorems need auto-editor's sections to be in order and
 not overlap; `accepted_is_valid` below proves `read_cut` refuses the timeline otherwise. -/
 
@@ -283,6 +283,61 @@ theorem joined_shown {hold : Nat} (hh : 1 ≤ hold) (takes : List (Nat × Cut)) 
     refine join_shown _ _ ?_ two
     simpa [Nat.add_comm] using one
 
+/-- `word_times`: (mark on the first sound, mark on the last sound) of each word, in hundredths of a second, to (start, end).
+`last` is the latest mark so far. The code starts it at 20, so its -1 for "no mark" acts like 0 here. -/
+def wordTimes (last : Nat) : Cut → Cut
+  | [] => []
+  | (f, s) :: rest =>
+    let more := wordTimes (max (max f last) s) rest
+    (min (max f last) (max (last + 10) (max f last - 30)),
+     min (max (max f last) s + 10) (more.head?.elim (max (max f last) s + 10) (·.1))) :: more
+
+/-- Words come in order, none ends before it starts, and none runs into the next. -/
+def InOrder (lo : Nat) : Cut → Prop
+  | [] => True
+  | (a, b) :: rest => lo ≤ a ∧ a ≤ b ∧ InOrder b rest
+
+theorem inOrder_from {l m : Nat} (c : Cut) (v : InOrder l c) (h : ∀ x, c.head? = some x → m ≤ x.1) : InOrder m c := by
+  cases c with
+  | nil => trivial
+  | cons x r => obtain ⟨a, b⟩ := x; exact ⟨h (a, b) rfl, v.2⟩
+
+/-- Whatever marks whisper gives, even out of order or missing. -/
+theorem words_in_order (marks : Cut) : ∀ last, InOrder last (wordTimes last marks) ∧ (wordTimes last marks).length = marks.length := by
+  induction marks with
+  | nil => intro last; exact ⟨trivial, rfl⟩
+  | cons x r ih =>
+    obtain ⟨f, s⟩ := x; intro last
+    obtain ⟨o, n⟩ := ih (max (max f last) s)
+    simp only [wordTimes, List.length_cons, n, and_true, InOrder]
+    cases e : wordTimes (max (max f last) s) r with
+    | nil => simp only [List.head?_nil, Option.elim_none, InOrder, and_true]; omega
+    | cons y t =>
+      obtain ⟨a, b⟩ := y
+      rw [e] at o
+      simp only [InOrder] at o
+      simp only [List.head?_cons, Option.elim_some, InOrder]
+      exact ⟨by omega, by omega, by omega, o.2⟩
+
+/-- Each word starts at its own first mark or up to 0.3 s before it. -/
+def Near : Cut → Cut → Prop
+  | [], [] => True
+  | (f, _) :: marks, (a, _) :: words => a ≤ f ∧ f ≤ a + 30 ∧ Near marks words
+  | _, _ => False
+
+/-- When the marks are in order, a word starts at its own mark or up to 0.3 s before it. -/
+theorem words_near (marks : Cut) : ∀ last, InOrder last marks →
+    Near marks (wordTimes last marks) := by
+  induction marks with
+  | nil => intro last _; trivial
+  | cons x r ih =>
+    obtain ⟨f, s⟩ := x; intro last h
+    simp only [InOrder] at h
+    simp only [wordTimes, Near]
+    refine ⟨by omega, by omega, ih _ ?_⟩
+    · have : max (max f last) s = s := by omega
+      rw [this]; exact h.2.2
+
 #print axioms monotone
 #print axioms conserved
 #print axioms normal_speed
@@ -292,6 +347,8 @@ theorem joined_shown {hold : Nat} (hh : 1 ≤ hold) (takes : List (Nat × Cut)) 
 #print axioms within_valid
 #print axioms within_len
 #print axioms joined_shown
+#print axioms words_in_order
+#print axioms words_near
 
 def pairs : List Nat → Cut
   | a :: b :: r => (a, b) :: pairs r
@@ -305,7 +362,8 @@ def flat (c : Cut) : String := " ".intercalate (c.flatMap (fun g => [toString g.
 
 /-- Each input line is a letter, then numbers; prints the model's answer to compare with Python.
 m: total, t, sections. r: total, clips. p: pause, sections. c: hold, total, (start, end) of each caption's words.
-w: lo, hi, sections. j: hold, then for each take its length, how many numbers follow, and those (start, end) numbers. -/
+w: lo, hi, sections. j: hold, then for each take its length, how many numbers follow, and those (start, end) numbers.
+d: the two marks of each word, -1 for none. -/
 partial def takesOf : List Nat → List (Nat × Cut)
   | n :: k :: r => (n, pairs (r.take k)) :: takesOf (r.drop k)
   | _ => []
@@ -323,5 +381,6 @@ def main : IO Unit := do
     | some "p", p :: xs => IO.println (flat (phrases p (pairs xs)))
     | some "w", lo :: hi :: xs => IO.println (flat (within lo hi (pairs xs)))
     | some "j", h :: xs => IO.println (flat (joined h 0 (takesOf xs)))
+    | some "d", _ => IO.println (flat (wordTimes 20 (pairs (w.tail.filterMap (·.toInt?.map Int.toNat)))))
     | some "c", h :: total :: xs => IO.println (flat (captions h total (pairs xs)))
     | _, _ => pure ()

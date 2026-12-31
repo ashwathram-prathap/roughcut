@@ -32,7 +32,7 @@ def test_map():
     r = sh(lean, "--run", proof, input="".join(f"m {t} {x} {' '.join(f'{a} {b}' for a, b in keep)}\n" for t, x, keep in cases))
     assert r.returncode == 0, r.stdout + r.stderr
     axioms, answers = [x for x in r.stdout.splitlines() if "axioms" in x], [x for x in r.stdout.splitlines() if "axioms" not in x]
-    assert len(axioms) == 9 and all(set(re.search(r"\[(.*)\]", x)[1].split(", ")) <= {"propext", "Classical.choice", "Quot.sound"} for x in axioms), axioms
+    assert len(axioms) == 11 and all(set(re.search(r"\[(.*)\]", x)[1].split(", ")) <= {"propext", "Classical.choice", "Quot.sound"} for x in axioms), axioms
     assert len(answers) == len(cases)
     for (total, x, keep), line in zip(cases, answers):
         cut = rc.gaps(keep, total)
@@ -227,6 +227,56 @@ def check_captions(text, words, length, alone=()):
 def test_plain():
     for a, b in (("Twenty dollars", "$20.00"), ("it's 5%", "It’s five percent."), ("$1,500", "1500 dollars"), ("one-off", "1 off")): assert rc.plain(a) == rc.plain(b), (a, b)
 
+def test_word_times():
+    """By hand, in hundredths: speech starts at 30. Marks 50; 100-120; 200: words 30-60, 70-130, 170-210. Then a word right after, marked 205:
+    it starts at 205, as 210 is past its own mark, and the word before gives way to it."""
+    assert rc.word_times([(50, 50), (100, 120), (200, 200)]) == [[30, 60], [70, 130], [170, 210]]
+    assert rc.word_times([(200, 200), (205, 205)]) == [[170, 205], [205, 215]]
+    lines, real = [], []
+    for n in range(3000):
+        at, marks = 20, []
+        for _ in range(rng.randint(0, 12)):
+            first = at + rng.choice([0, 1, 5, 9, 10, 11, 29, 30, 31, 40, 41, 90]); at = first + rng.choice([0, 0, 3, 25]); marks.append((first, at))
+        if n % 2: marks = [tuple(rng.choice([v, v, -1, rng.randint(-1, 400)]) for v in m) for m in marks]      # marks lost or out of order
+        out = rc.word_times(marks); lines.append("d " + " ".join(str(v) for m in marks for v in m)); real.append(" ".join(str(v) for w in out for v in w))
+        flat = [v for w in out for v in w]; assert flat == sorted(flat) and len(out) == len(marks), (marks, out)
+        if n % 2 == 0: assert all(0 <= m[0] - w[0] <= 30 for m, w in zip(marks, out)), (marks, out)
+    r = sh(Path.home()/".elan/bin/lean", "--run", HERE/"proofs/RoughCut.lean", input="\n".join(lines)); assert r.returncode == 0, r.stdout + r.stderr
+    model = [x.strip() for x in r.stdout.splitlines() if "axioms" not in x]; assert model == real
+    # whisper's own shape: " Hel" marked 0.5 s, "lo" 0.6, "." 2.0 (ignored), then " you" 1.2. 0.3 s of lead comes off, so at 30 fps from frame 90:
+    token = lambda text, mark, p: {"text": text, "t_dtw": mark, "p": p}
+    data = {"transcription": [{"text": " Hello. you", "tokens": [token("[_BEG_]", -1, 1), token(" Hel", 50, .9), token("lo", 60, .4), token(".", 200, .1), token(" you", 120, .8)]},
+                              {"text": " [music]", "tokens": [token(" [music]", 300, .9)]}]}
+    assert [(w["text"], w["start"], w["end"], w["p"]) for w in rc.read_words(data, 0, 90, 110, F(30))] == [("Hello.", 90, 102, .4), ("you", 108, 110, .8)]
+    print("PASS word times - hand answers, and 3000 random sets of marks: in order, none overlapping, within 0.3 s of the mark, same as Lean")
+
+def test_differences():
+    """Words changed, dropped and added at places chosen here."""
+    say = lambda text, phrase=0: [{"text": t, "phrase": phrase} for t in text.split()]
+    for a, b, want in (("the code base is $20.", "The codebase is twenty dollars", []), ("Kate Botley said", "Kate Bottley said", [(1, 1, "Bottley")]), ("we go now", "we now", [(1, 1, "")]),
+                       ("we now", "we all go now", [(0, 0, "all go")]), ("now", "right now", [(0, 0, "right")]), ("a b c d", "", [(0, 3, "")]), ("", "some words", [])):
+        assert rc.differences(say(a), say(b)) == want, (a, b, rc.differences(say(a), say(b)))
+    vocab = [f"{a}{b}{c}" for a in "bdfgk" for b in "aeiou" for c in "lmnrst"]; total = 0
+    for _ in range(1000):
+        first, second, want = [], [], []
+        for phrase in range(rng.randint(1, 3)):
+            words = rng.sample(vocab, rng.randint(1, 20)); k = 0
+            while k < len(words):
+                first.append({"text": words[k], "phrase": phrase}); at = len(first) - 1; what = rng.choice("====xdi") if k % 2 else "="      # a word both hear between any two changes
+                heard = {"=": [words[k]], "x": ["zz"], "d": [], "i": [words[k], "zz", "yy"]}[what]; second += [{"text": t, "phrase": phrase} for t in heard]
+                if what != "=": want.append((at, at, " ".join(heard[what == "i":])))
+                k += 1
+        assert rc.differences(first, second) == want, (first, second); total += len(want)
+    for _ in range(2000):                                                      # any two transcripts: a word not listed was heard by both, in the same order
+        a, b = (say(" ".join(rng.choices(["pa", "ko", "mi"], k=rng.randint(0, 9)))) for _ in range(2)); found = rc.differences(a, b)
+        rest = iter([w["text"] for w in b]); listed = {k for i, j, _ in found for k in range(i, j + 1)}
+        if "".join(w["text"] for w in a) != "".join(w["text"] for w in b): assert found or not a
+        assert all(w["text"] in rest for k, w in enumerate(a) if k not in listed), (a, b, found)
+        assert all(i <= j < x for (i, j, _), (x, *_) in zip(found, found[1:])) or any(o for *_, o in found), found
+    lines = rc.to_check(say("Kay met Kay."), [(0, 0, "Kate"), (1, 1, ""), (2, 2, "Kate,")], lambda w: "t" + w["text"])
+    assert lines == ["Kay   (second model: Kate) at tKay, tKay.", "met   (second model: nothing) at tmet"], lines
+    print(f"PASS second listener - {total} planted changes all found and nothing else, joined words and $20 not counted as different")
+
 def test_speech():
     """Spoken by the Mac's own voice, over faint hiss, with known silences between."""
     script = ["I built a robot that waters my plants.", "The first version flooded my kitchen.", "It cost me twenty dollars and one weekend.", "Follow for part two."]
@@ -247,12 +297,15 @@ def test_speech():
     assert sorted(p.name for p in out.iterdir()) == sorted(["IMG 7 & 'take'.mp4", "captions.srt", "cut.fcpxml", "takes.json", "takes.md", "transcript.tsv", "next.md"])
     rows = [x.split("\t") for x in (out/"transcript.tsv").read_text().splitlines()[1:]]
     flat = lambda text: " ".join(rc.plain(text))
-    assert flat(" ".join(x[5] for x in rows)) == flat(" ".join(said)), rows        # every word I had it say, false start included
+    kit = json.loads((out/"takes.json").read_text()); listed = {k for i, j, _ in kit["checks"] for k in range(i, j + 1)}
+    truth = [{"text": t, "phrase": 0} for t in " ".join(said).split()]             # every word I had it say, false start included. Any it got wrong must be on the list to check
+    wrong = rc.differences([{**w, "phrase": 0} for w in kit["words"]], truth); assert len(wrong) <= 1 and all(k in listed for i, j, _ in wrong for k in range(i, j + 1)), (wrong, kit["checks"])
+    for i, _, right in wrong: rows[i][5] = right
     def where(t): return next((i for i, (a, b) in enumerate(spans) if a - .25 <= t <= b + .25), None)
     heard = [" ".join(x[5] for x in rows if where(float(x[0])) == i) for i in range(6)]
     assert [flat(h) for h in heard] == [flat(s) for s in said], heard              # and inside the right recording
     keep = sections(out, 30); length = sum(b - a for a, b, _ in keep)
-    caps = check_captions((out/"captions.srt").read_text(), [x[5] for x in rows], F(length, 30))
+    caps = check_captions((out/"captions.srt").read_text(), [w["text"] for w in kit["words"]], F(length, 30))
     for a, b in spans:                                                            # first caption of each take is up as its sound starts
         s = next(o + a * 30 - x for x, y, o in keep if x <= a * 30 + 8 and a * 30 <= y) / 30
         assert min(abs(c - s) for c, _ in caps) <= .35, (a, s, caps)
@@ -267,6 +320,13 @@ def test_speech():
     assert "SUGGESTED" in first[0] and "SUGGESTED" in first[1] and "SUGGESTED" not in first[2] and "missed 3" in first[2], first
     assert "word for word" in part[2].splitlines()[1] and "thirty" not in part[2].splitlines()[1], part[2]
     todo = (out/"next.md").read_text(); assert "ear for line 1, 3." in todo and "No take found for line 4" in todo, todo
+    assert "wo speech models heard the same words" in todo or "A second speech model heard something else" in todo, todo
+    kit["checks"] = [[k, k, "zebra"] for k in range(len(kit["words"]))]; (out/"takes.json").write_text(json.dumps(kit))
+    r = sh(TOOL, out, "--use", "2a"); told = [x for x in r.stdout.splitlines() if x.startswith("CHECK THE WORDS")]       # only the chosen take's words, at their new times
+    assert flat(" ".join(x.split(": ", 1)[1].split("   (")[0] for x in told)) == flat(script[1]) and all("zebra" in x for x in told), told
+    when = [float(x.rsplit(":", 1)[1]) for x in told]; long = float(re.search(r"([\d.]+) s\.", r.stdout)[1])
+    assert when == sorted(when) and when[0] < .5 and long / 2 < when[-1] < long, (told, long)
+    del kit["checks"]; (out/"takes.json").write_text(json.dumps(kit)); assert sh(TOOL, out, "--use", "2a").returncode == 0       # a kit made before the second listener
     held = {p: digest(p) for p in out.iterdir()}
     r = sh(TOOL, clip, "--out", out); assert r.returncode and "already exists" in r.stderr and held == {p: digest(p) for p in out.iterdir()}
     soft = tmp/"soft.mov"; ff("-i", clip, "-af", "volume=-30dB", "-c:v", "copy", "-c:a", "aac", soft)   # same speech, very quiet
@@ -290,7 +350,8 @@ def test_failures():
         r = sh(TOOL, bad, "--out", tmp/"no"); assert r.returncode and "Traceback" not in r.stderr and not (tmp/"no").exists(), (bad, r.stderr)
     r = sh(sys.executable, TOOL, clip, "--out", tmp/"no", env={"PATH": "/nowhere", "HOME": str(tmp)})     # nothing installed
     assert r.returncode and r.stderr.startswith("Missing: ffmpeg, ffprobe, auto-editor, whisper-cli, the whisper model at ") and not (tmp/"no").exists(), r.stderr
+    r = sh(TOOL, tmp, "--use", "1a", "--names", "Ada"); assert r.returncode and "--use needs" in r.stderr, r.stderr
     print("PASS failures - silent, no sound, wrong type, missing file, missing tools: clear message, nothing left behind")
 
 if __name__ == "__main__":
-    test_map(); test_steps_match_lean(); test_choose(); test_cuts(); planted(); random_captions(); test_plain(); test_speech(); test_full(); test_failures()
+    test_map(); test_steps_match_lean(); test_choose(); test_cuts(); planted(); random_captions(); test_plain(); test_word_times(); test_differences(); test_speech(); test_full(); test_failures()
