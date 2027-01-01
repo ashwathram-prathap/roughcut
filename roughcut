@@ -32,7 +32,8 @@ NUMBERS = {w: str(n) for n, w in enumerate("zero one two three four five six sev
 NUMBERS |= {w: str(n) for n, w in zip(range(30, 100, 10), "thirty forty fifty sixty seventy eighty ninety".split())}
 
 def run(tool, *args):
-    r = subprocess.run([tool, *map(str, args)], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
+    try: r = subprocess.run([tool, *map(str, args)], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
+    except FileNotFoundError: raise SystemExit(f"Missing: {tool}. The README says how to install it.")
     if r.returncode: raise SystemExit(f"{tool} failed: {(r.stderr or r.stdout).strip()[-600:]}")
     return r.stdout
 
@@ -43,6 +44,10 @@ def probe(path):
 def new_time(t, keep):
     """Frame t of the clip, as a frame of the cut: how much was kept before it."""
     return sum(max(0, min(t, b) - a) for a, b in keep)
+
+def mmss(f, fps):
+    """Frame f as minutes:seconds, rounded once to a hundredth of a second and then split, so it never reads 4:60.00."""
+    c = int(F(f) / fps * 100 + F(1, 2)); return f"{c // 6000}:{c % 6000 // 100:02}.{c % 100:02}"
 
 def gaps(keep, total):
     """What was removed."""
@@ -62,20 +67,42 @@ def make_copy(clip, dest):
     named, average = (F(video[k]) if not video[k].endswith("/0") else F(0) for k in ("r_frame_rate", "avg_frame_rate"))
     fps = named if named in RATES else min(RATES, key=lambda r: abs(r - (average or named)))
     run("ffmpeg", "-v", "error", "-n", "-i", clip, "-map", "0:v:0", "-map", "0:a:0", "-dn",
-        "-vf", f"fps={fps}:start_time=0,scale=-2:'min(1920,ih)'", "-af", "aresample=async=1:first_pts=0",
+        "-vf", f"fps={fps}:start_time=0,scale=-2:'min(1920,trunc(ih/2)*2)'", "-af", "aresample=async=1:first_pts=0",
         "-c:v", "libx264", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac_at", "-b:a", "192k", "-movflags", "+faststart", dest)
     made = next(s for s in probe(dest)["streams"] if s["codec_type"] == "video")
     notes = []
-    if fps != 30: notes.append(f"The clip is {float(fps):.2f} fps. Set the editing timeline to match before importing.")
+    real = average or named
+    if named not in RATES and abs(real - fps) > fps / 200:       # not one of RATES, so the copy has the nearest of them
+        notes.append(f"The clip is {float(real):.2f} fps and the copy is {float(fps):.2f} fps, the nearest rate this tool makes. Set the editing timeline to {float(fps):.2f} fps before importing.")
+    elif fps != 30: notes.append(f"The clip is {float(fps):.2f} fps. Set the editing timeline to match before importing.")
     if video.get("color_transfer") in ("arib-std-b67", "smpte2084"): notes.append("The clip is HDR and the copy is 8-bit. Check that the colour looks right.")
     return fps, int(made["nb_frames"]), notes
 
-def threshold(copy):
+def gate(loud):
     """How loud counts as speech: auto-editor's usual 4%, less for a quiet clip, or it cuts into the words."""
-    levels = sorted(float(x) for x in run("auto-editor", "levels", copy, "--no-cache").split() if x[0].isdigit())
-    loud = levels[int(.98 * len(levels))] if levels else 0          # not the peak, which could be one click
-    if loud < .002: raise SystemExit("The clip is silent, or far too quiet to use.")
-    return .04 * min(1, loud / .5), ["The recording is quiet. Raise the voice in the mix, and check no words were clipped at the cuts."] if loud < .15 else []
+    return .04 * min(1, loud / .5)
+
+def speech_level(levels, fps=30):
+    """How loud the speech is, and whether it had to be taken from the loudest part only. It is the 98th percentile of the
+    frame levels, not the peak, which could be one click. When sound fills under 2% of the clip that percentile is the room
+    and not the voice: it would itself be cut as silence beside the loudest quarter second, and nothing in the clip is quieter
+    than its own gate. Only then the level is taken from the loudest quarter second, lowered while more sound is found."""
+    levels = sorted(levels)
+    if not levels: return 0, False
+    loud, few = levels[int(.98 * len(levels))], math.ceil(fps / 4)
+    top = levels[-few] if len(levels) >= few else levels[0]
+    if not (loud < gate(top) and levels[int(.02 * len(levels))] >= gate(loud)): return loud, False
+    while True:
+        some = [x for x in levels if x >= gate(top)]; lower = some[int(.98 * len(some))]
+        if lower >= top: return top, True
+        top = lower
+
+def threshold(copy, fps=30):
+    loud, sparse = speech_level([float(x) for x in run("auto-editor", "levels", copy, "--no-cache").split() if x[0].isdigit()], fps)
+    if loud < .002: raise SystemExit("The clip is silent, or far too quiet to use. Only its first sound track is read.")
+    notes = ["The recording is quiet. Raise the voice in the mix, and check no words were clipped at the cuts."] if loud < .15 else []
+    if sparse: notes.append("Sound fills under 2% of the clip, so how loud speech is was taken from the loudest quarter second. Check that nothing quiet was cut away.")
+    return gate(loud), notes
 
 def read_cut(path, fps, total):
     """The kept sections, read from the timeline file itself so everything else matches it."""
@@ -201,7 +228,7 @@ def align(said, lines):
     best, back = [0], []                                  # best score after each word, and how it was reached
     row = [None] * len(script)
     for i, word in enumerate(said):
-        new, how, reach, via = [None] * len(script), [None] * len(script), None, None
+        new, how, hits, reach, via = [None] * len(script), array.array("i", [-1]) * len(script), bytearray(len(script)), None, None   # how: -2 is a start
         for k, (n, w) in enumerate(script):
             if k == 0 or script[k - 1][0] != n: reach = None
             elif row[k - 1] is not None and (reach is None or row[k - 1] >= reach - 1): reach, via = row[k - 1], k - 1
@@ -210,18 +237,18 @@ def align(said, lines):
             if hit: options.append((best[i] - 1, "start"))
             if reach is not None: options.append((reach + (2 if hit else -1), via))
             if row[k] is not None: options.append((row[k] - 1, k))
-            if options: new[k], how[k] = max(options, key=lambda o: o[0]); how[k] = (how[k], hit and how[k] != k)
+            if options: new[k], came = max(options, key=lambda o: o[0]); how[k] = -2 if came == "start" else came; hits[k] = hit and came != k
         top = max((k for k in range(len(script)) if new[k] is not None), key=lambda k: new[k], default=None)
         take = top is not None and new[top] > best[i]
-        best.append(new[top] if take else best[i]); back.append((how, top if take else None)); row = new
+        best.append(new[top] if take else best[i]); back.append((how, top if take else None, hits)); row = new
     takes, i = [], len(said) - 1
     while i >= 0:
         k = back[i][1]
         if k is None: i -= 1; continue
         last, right = i, 0
         while True:
-            came, hit = back[i][0][k]; right += hit; i -= 1
-            if came == "start": break
+            came, hit = back[i][0][k], back[i][2][k]; right += hit; i -= 1
+            if came == -2: break
             k = came
         takes.append((script[k][0], i + 1, last, right))
     return takes[::-1]
@@ -352,7 +379,7 @@ def choose(folder, names):
     if len(set(names)) < len(names): raise SystemExit("The same take is listed twice.")
     if read_cut(folder/"cut.fcpxml", fps, kit["total"]) != keep: raise SystemExit("cut.fcpxml was changed after the kit was made, so the takes no longer match it.")
     spans, clips, caps, at, tight, doubt = phrases(keep, fps), [], [], 0, [], []
-    clock = lambda f: f"{int(f / fps) // 60}:{float(f / fps) % 60:05.2f}"
+    clock = lambda f: mmss(f, fps)
     for n in names:
         first, last = takes[n]; part = within(*take_ends(words, spans, kit["loud"], fps, first, last), keep)
         if not part: raise SystemExit(f"Take {n} has no sound left in the cut.")
@@ -553,6 +580,11 @@ def model(tag):
     """Where a speech model is, or None. Extra folders can be given in ROUGHCUT_MODELS."""
     return next((f for d in [MODELS, *filter(None, os.environ.get("ROUGHCUT_MODELS", "").split(":"))] if (f := Path(d)/SPEECH[tag.upper()]).is_file()), None)
 
+def ready(tag):
+    """The listener can be used: its model is there, and so is the program that reads it."""
+    f, who = model(tag), tag.upper()
+    return bool(f) and (os.access(f, os.X_OK) if who == "A" else bool(shutil.which("parakeet-cli" if who == "P" else "whisper-cli")))
+
 def listen(tag, speed, wav, windows, tmp, prompt=""):
     """What one listener hears in each (from, to) window, in seconds of wav."""
     files = []
@@ -596,7 +628,7 @@ def relisten(kit, wav, spots, tmp, prompt="", widths=WIDTHS, who=AGAIN):
         for w in widths: windows.append((s, max(0, round(a - w * fps)), min(end, round(b + w * fps))))
     got = {s: [] for s in range(len(spots))}; once = sorted({(a, b) for _, a, b in windows})
     for tag, speed in who:
-        if not model(tag): continue
+        if not ready(tag): continue
         for (a, b), text in zip(once, listen(tag, speed, wav, [(float(a / fps), float(b / fps)) for a, b in once], tmp, prompt if tag.upper() in DTW else "")):
             h = {"tag": tag if speed in (1, .8) else tag + "'", "text": text, **window(kit, a, b)}
             if prompt and tag.upper() in DTW: h["tag"] += "*"
@@ -706,7 +738,9 @@ def check(folder, names=""):
     try: kit = json.loads((folder/"takes.json").read_text())
     except FileNotFoundError: raise SystemExit(f"{folder} has no takes.json, so it is not a roughcut kit.")
     fps = F(kit["fps"]); spans = phrases([tuple(k) for k in kit["keep"]], fps); heard = {"fps": kit["fps"], "spans": spans, "words": kit["words"], "heard": []}
-    who = [w for w in DEEP if model(w[0])]; lost = sorted({SPEECH[t.upper()] for t, _ in DEEP if not model(t)})
+    who = [w for w in DEEP if ready(w[0])]
+    why = lambda t: "" if not model(t) else " (it cannot be run)" if t.upper() == "A" else f" (the {'parakeet-cli' if t.upper() == 'P' else 'whisper-cli'} program is missing)"
+    lost = sorted({SPEECH[t.upper()] + why(t) for t, _ in DEEP if not ready(t)})
     if not any(t.upper() != "T" for t, _ in who): raise SystemExit(f"No second listener found in {MODELS} or ROUGHCUT_MODELS: {', '.join(lost)}.")
     with tempfile.TemporaryDirectory() as tmp:
         run("ffmpeg", "-v", "error", "-i", the_copy(folder), "-vn", "-ac", "1", "-ar", "16000", f"{tmp}/all.wav")
@@ -717,7 +751,7 @@ def check(folder, names=""):
     (folder/"check.json").write_text(json.dumps(heard)); write_places(folder, heard)
 
 def write_places(folder, heard):
-    fps, places = F(heard["fps"]), find_places(heard); clock = lambda f: f"{int(f / fps) // 60}:{float(f / fps) % 60:05.2f}"
+    fps, places = F(heard["fps"]), find_places(heard); clock = lambda f: mmss(f, fps)
     (folder/"places.txt").write_text(show_places(heard, places, clock)); (folder/"listen.html").write_text(listen_page(folder, heard, places, clock))
     print(f"{sum(map(len, places.values()))} doubtful places. Open {folder/'listen.html'} to hear each one and pick. The same list as text: {folder/'places.txt'}")
 
@@ -776,7 +810,7 @@ def fix(folder, file, names):
     if key_line.strip() != f"places: {places_key(places)}": raise SystemExit(f"The first line of the answers must be the first line of places.txt now: places: {places_key(places)}")
     try: answers = read_answers(rest); words, slots, asked = corrected(heard, places, answers, [x.strip() for x in names.split(",") if x.strip()])
     except ValueError as e: raise SystemExit(f"Nothing was written. {e}")
-    fps, keep = F(kit["fps"]), [tuple(k) for k in kit["keep"]]; clock = lambda f: f"{int(f / fps) // 60}:{float(f / fps) % 60:05.2f}"
+    fps, keep = F(kit["fps"]), [tuple(k) for k in kit["keep"]]; clock = lambda f: mmss(f, fps)
     takes, empty = {}, []
     for name, (a, b) in kit["takes"].items():
         mine = [k for k, s in enumerate(slots) if s is not None and a <= s <= b]
@@ -802,12 +836,12 @@ def fix(folder, file, names):
 def build(clip, script, out, names=""):
     copy, cut = out/(clip.stem + ".mp4"), out/"cut.fcpxml"
     fps, total, notes = make_copy(clip, copy)
-    level, quiet = threshold(copy); notes += quiet
+    level, quiet = threshold(copy, fps); notes += quiet
     run("auto-editor", copy, "--edit", f"audio:threshold={level:.5f}", "--cut-out", f"{total},end",   # sound can outlast the picture by a frame
         "--export", "resolve", "-o", cut, "--no-cache", "-q")
     keep = read_cut(cut, fps, total)
     words, checks = transcribe(copy, phrases(keep, fps), fps, names)
-    clock = lambda f: f"{int(f / fps) // 60}:{float(f / fps) % 60:05.2f}"
+    clock = lambda f: mmss(f, fps)
     span = lambda a, b: f"{clock(a)}-{clock(b)} (in cut {clock(new_time(a, keep))}-{clock(new_time(b, keep))})"
     (out/"transcript.tsv").write_text("start\tend\tcut_start\tcut_end\tsure\tword\n" + "".join(
         "\t".join(f"{float(x / fps):.3f}" for x in (w["start"], w["end"], new_time(w["start"], keep), new_time(w["end"], keep))) + f"\t{w['p']:.2f}\t{w['text']}\n" for w in words))
@@ -866,6 +900,7 @@ def main():
     if a.check or a.again or a.fix:
         if not clip.is_dir() or a.script or a.out: p.error("--check, --again and --fix need the kit folder, and no --script or --out")
         if a.fix and not a.fix.expanduser().is_file(): p.error(f"there is no {a.fix}")
+        if not shutil.which("ffmpeg"): raise SystemExit("Missing: ffmpeg. The README says how to install it.")
         return check(clip, a.names) if a.check else again(clip, a.again, a.names) if a.again else fix(clip, a.fix.expanduser(), a.names)
     if a.use:
         if not clip.is_dir() or a.script or a.names or a.out: p.error("--use needs the kit folder, and no --script, --names or --out")
@@ -875,7 +910,10 @@ def main():
     if lost: raise SystemExit(f"Missing: {', '.join(lost)}. The README says how to install it.")
     script = None
     if a.script:
-        script = [x.strip() for x in a.script.expanduser().read_text().splitlines() if x.strip() and not x.lstrip().startswith("#")]
+        try: text = a.script.expanduser().read_text()
+        except UnicodeDecodeError: p.error(f"the script {a.script} is not plain text in UTF-8. Save it as UTF-8 and run again")
+        except OSError as e: p.error(f"the script {a.script} cannot be read: {e.strerror}")
+        script = [x.strip() for x in text.splitlines() if x.strip() and not x.lstrip().startswith("#")]
         if not any(map(plain, script)): p.error("the script has no lines")
     out = (a.out or Path(clip.stem + "-rough")).expanduser().resolve()
     try: out.mkdir(parents=True)                          # fails if anything is there, so nothing is overwritten

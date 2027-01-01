@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Rough-cut kit checked against answers worked out by hand. Run: python3 test_roughcut.py"""
-import atexit, contextlib, hashlib, io, json, importlib.util, math, random, re, shutil, subprocess, sys, tempfile
+import atexit, contextlib, hashlib, io, json, importlib.util, math, os, random, re, shutil, subprocess, sys, tempfile, tracemalloc
 import xml.etree.ElementTree as ET
 from fractions import Fraction as F
 from importlib.machinery import SourceFileLoader
@@ -12,6 +12,30 @@ rc = importlib.util.module_from_spec(importlib.util.spec_from_loader("roughcut",
 tmp = Path(tempfile.mkdtemp()); atexit.register(shutil.rmtree, tmp, True)
 rng = random.Random(7)
 
+LEAN = next((x for x in (os.environ.get("LEAN"), Path.home()/".elan/bin/lean", shutil.which("lean")) if x and Path(x).is_file()), None)
+
+def absent(what, found={}):
+    """Why a test cannot run on this computer, or nothing."""
+    if what == "lean": return "" if LEAN else "no Lean 4 in ~/.elan/bin, on PATH or in $LEAN"
+    if what == "say": return "" if Path("/usr/bin/say").exists() else "no /usr/bin/say, the Mac's voice"
+    if what == "ffmpeg": return "" if shutil.which("ffmpeg") and shutil.which("ffprobe") else "no ffmpeg"
+    if "kit" not in found:                                # everything a new kit needs, as the tool itself asks for it
+        lost = [t for t in ("ffmpeg", "ffprobe", "auto-editor", "whisper-cli") if not shutil.which(t)] + [m.name for m in (rc.MODEL, rc.SECOND) if not m.is_file()]
+        if not lost and subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc", "-t", "0.1", "-c:a", "aac_at", str(tmp/"probe.m4a")], capture_output=True).returncode:
+            lost = ["Apple's audio encoder aac_at in ffmpeg (Mac only)"]
+        found["kit"] = "no " + ", ".join(lost) if lost else ""
+    return found["kit"]
+
+def needs(*what):
+    """The test is skipped, with a line saying why, where something it needs is not installed."""
+    def wrap(test):
+        def run():
+            lack = [why for w in what if (why := absent(w))]
+            if lack: print(f"SKIP {test.__name__} - {'; '.join(lack)}"); return
+            return test()
+        run.__name__, run.__doc__ = test.__name__, test.__doc__; return run
+    return wrap
+
 def sh(*a, text=True, **k): return subprocess.run([str(x) for x in a], capture_output=True, text=text, **k)
 def ff(*a): r = sh("ffmpeg", "-v", "error", "-y", *a); assert r.returncode == 0, r.stderr
 def digest(p): return hashlib.sha256(p.read_bytes()).hexdigest()
@@ -20,8 +44,9 @@ def sections(folder, fps):
     n = lambda c, k: round(F(c.get(k, "0s")[:-1]) * fps)
     return [(n(c, "start"), n(c, "start") + n(c, "duration"), n(c, "offset")) for c in ET.parse(folder/"cut.fcpxml").getroot().iter("asset-clip")]
 
+@needs("lean")
 def test_map():
-    lean = Path.home()/".elan/bin/lean"; proof = HERE/"proofs/RoughCut.lean"
+    lean = LEAN; proof = HERE/"proofs/RoughCut.lean"
     source = re.sub(r"/-.*?-/", "", proof.read_text(), flags=re.S)
     assert not re.search(r"\b(sorry|axiom|native_decide)\b", source)
     cases = []
@@ -32,7 +57,7 @@ def test_map():
     r = sh(lean, "--run", proof, input="".join(f"m {t} {x} {' '.join(f'{a} {b}' for a, b in keep)}\n" for t, x, keep in cases))
     assert r.returncode == 0, r.stdout + r.stderr
     axioms, answers = [x for x in r.stdout.splitlines() if "axioms" in x], [x for x in r.stdout.splitlines() if "axioms" not in x]
-    assert len(axioms) == 11 and all(set(re.search(r"\[(.*)\]", x)[1].split(", ")) <= {"propext", "Classical.choice", "Quot.sound"} for x in axioms), axioms
+    assert len(axioms) == 15 and all("does not depend on any axioms" in x or set(re.search(r"\[(.*)\]", x)[1].split(", ")) <= {"propext", "Classical.choice", "Quot.sound"} for x in axioms), axioms
     assert len(answers) == len(cases)
     for (total, x, keep), line in zip(cases, answers):
         cut = rc.gaps(keep, total)
@@ -41,6 +66,7 @@ def test_map():
         assert rc.new_time(x, keep) == sum(inside[:x]) and sum(b - a for a, b in cut) == total - sum(inside)
     print("\n".join(axioms)); print("PASS time map - 3000 random cuts: Python, the Lean model and a frame-by-frame count agree")
 
+@needs("lean")
 def test_steps_match_lean():
     """read_cut, phrases and captions answer like the proven models, on timelines broken in every way the check names too."""
     lines, real, seen = [], [], {"kept": 0, "refused": 0}
@@ -65,12 +91,13 @@ def test_steps_match_lean():
             marks = sorted(rng.choices(range(total + 1), k=2)); k = rng.randint(1, 3); ends.append([rc.new_time(v, keep) for v in marks])
             words += [{"phrase": 0, "text": f"w{g}" + "." * (i == k - 1), "start": marks[0] if i == 0 else 0, "end": marks[1] if i == k - 1 else 0} for i in range(k)]
         lines.append(f"c {round(.3 * fps)} {size} {flat(ends)}"); real.append(flat((a, b) for a, b, _ in rc.captions(words, keep, fps)))
-    r = sh(Path.home()/".elan/bin/lean", "--run", HERE/"proofs/RoughCut.lean", input="\n".join(lines)); assert r.returncode == 0, r.stdout + r.stderr
+    r = sh(LEAN, "--run", HERE/"proofs/RoughCut.lean", input="\n".join(lines)); assert r.returncode == 0, r.stdout + r.stderr
     model = [x.strip() for x in r.stdout.splitlines() if "axioms" not in x]
     assert len(model) == len(real) and min(seen.values()) > 300, seen
     for i, a, b in zip(lines, model, real): assert a == b.strip(), (i, a, b)
     print(f"PASS Lean steps - {len(lines)} answers agree: {seen['kept']} timelines read, {seen['refused']} refused, phrases and captions")
 
+@needs("lean")
 def test_choose():
     """Takes picked in any order from made-up kits. The answer is a list of clip frames, counted one at a time here."""
     lines, real, tried, flagged = [], [], 0, 0
@@ -141,7 +168,7 @@ def test_choose():
         lines.append(f"j {round(.3 * fps)} " + " ".join(map(str, flatj)))
         real.append(" ".join(f"{a + base} {b + base}" for (_, _, _, base), caps in zip(parts, joined) for a, b, _ in caps))
         assert [(round(a * 1000 / fps), t) for (_, _, _, base), caps in zip(parts, joined) for a, b, t in [(a + base, b, t) for a, b, t in caps]] == [(round(t * 1000), l) for t, l in got]
-    r = sh(Path.home()/".elan/bin/lean", "--run", HERE/"proofs/RoughCut.lean", input="\n".join(lines)); assert r.returncode == 0, r.stdout + r.stderr
+    r = sh(LEAN, "--run", HERE/"proofs/RoughCut.lean", input="\n".join(lines)); assert r.returncode == 0, r.stdout + r.stderr
     model = [x.strip() for x in r.stdout.splitlines() if "axioms" not in x]
     assert len(model) == len(real) and tried > 300, (len(model), len(real), tried)
     for i, a, b in zip(lines, model, real): assert a == b, (i, a, b)
@@ -157,6 +184,7 @@ def test_choose():
         assert rc.join(*w, level, F(30)) in real_gap, late
     print(f"PASS chosen takes - {tried} random choices: exact frames, order and caption times by counting, {len(lines)} answers match Lean, {flagged} cuts inside a breath all named, bad choices refused")
 
+@needs("kit")
 def test_cuts():
     """Tone at 1-2, 4-5.5, 7-8, 10-10.5, 11-12 s of 14 s. auto-editor keeps 0.2 s each side, so by hand:
     0.8-2.2, 3.8-5.7, 6.8-8.2, 9.8-12.2. The 0.5 s silence at 10.5 leaves only 0.1 s to cut, under the 0.2 s minimum."""
@@ -241,6 +269,7 @@ def check_captions(text, words, length, alone=()):
 def test_plain():
     for a, b in (("Twenty dollars", "$20.00"), ("it's 5%", "It’s five percent."), ("$1,500", "1500 dollars"), ("one-off", "1 off")): assert rc.plain(a) == rc.plain(b), (a, b)
 
+@needs("lean")
 def test_word_times():
     """By hand, in hundredths: speech starts at 30. Marks 50; 100-120; 200: words 30-60, 70-130, 170-210. Then a word right after, marked 205:
     it starts at 205, as 210 is past its own mark, and the word before gives way to it."""
@@ -255,7 +284,7 @@ def test_word_times():
         out = rc.word_times(marks); lines.append("d " + " ".join(str(v) for m in marks for v in m)); real.append(" ".join(str(v) for w in out for v in w))
         flat = [v for w in out for v in w]; assert flat == sorted(flat) and len(out) == len(marks), (marks, out)
         if n % 2 == 0: assert all(0 <= m[0] - w[0] <= 30 for m, w in zip(marks, out)), (marks, out)
-    r = sh(Path.home()/".elan/bin/lean", "--run", HERE/"proofs/RoughCut.lean", input="\n".join(lines)); assert r.returncode == 0, r.stdout + r.stderr
+    r = sh(LEAN, "--run", HERE/"proofs/RoughCut.lean", input="\n".join(lines)); assert r.returncode == 0, r.stdout + r.stderr
     model = [x.strip() for x in r.stdout.splitlines() if "axioms" not in x]; assert model == real
     # whisper's own shape: " Hel" marked 0.5 s, "lo" 0.6, "." 2.0 (ignored), then " you" 1.2. 0.3 s of lead comes off, so at 30 fps from frame 90:
     token = lambda text, mark, p: {"text": text, "t_dtw": mark, "p": p}
@@ -291,6 +320,7 @@ def test_differences():
     assert lines == ["Kay   (second model: Kate) at tKay, tKay.", "met   (second model: nothing) at tmet"], lines
     print(f"PASS second listener - {total} planted changes all found and nothing else, joined words and $20 not counted as different")
 
+@needs("say", "kit")
 def test_speech():
     """Spoken by the Mac's own voice, over faint hiss, with known silences between."""
     script = ["I built a robot that waters my plants.", "The first version flooded my kitchen.", "It cost me twenty dollars and one weekend.", "Follow for part two."]
@@ -348,6 +378,7 @@ def test_speech():
     near = sections(tmp/"soft", 30); assert len(near) == len(keep) and all(abs(a - x) <= 3 and abs(b - y) <= 3 for (a, b, _), (x, y, _) in zip(near, keep)), (near, keep)
     print("PASS speech - 6 recordings, all words kept in the right place, takes ranked as expected, source unchanged, no overwrite")
 
+@needs("kit")
 def test_full():
     """Sound from first to last frame, HDR picture: one section, all 90 frames, nothing removed."""
     clip = tmp/"full.mov"
@@ -357,6 +388,7 @@ def test_full():
     assert sections(tmp/"full", 30) == [(0, 90, 0)] and "0 silences removed" in r.stdout and "HDR" in r.stdout, r.stdout
     print("PASS full clip - sound to the last frame, nothing removed, HDR flagged")
 
+@needs("ffmpeg")
 def test_failures():
     clip = tmp/"quiet.mov"; ff("-f", "lavfi", "-i", "testsrc=s=64x64:r=30:d=2", "-f", "lavfi", "-i", "anullsrc", "-t", "2", "-c:v", "libx264", "-c:a", "aac", clip)
     mute = tmp/"mute.mov"; ff("-i", clip, "-an", "-c", "copy", mute); (tmp/"a.txt").write_text("x")
@@ -427,9 +459,10 @@ def test_places():
         rc.line_up(said[1], rc.readings(k, 1))
     print("PASS places - 5 worked by hand, 3,000 random pairs, 5,000 windows over several phrases")
 
+@needs("lean")
 def test_guard():
     """The real guard against the Lean model of it, and the proof itself."""
-    lean = Path.home()/".elan/bin/lean"; proof = HERE/"proofs/Fix.lean"; source = re.sub(r"/-.*?-/", "", proof.read_text(), flags=re.S)
+    lean = LEAN; proof = HERE/"proofs/Fix.lean"; source = re.sub(r"/-.*?-/", "", proof.read_text(), flags=re.S)
     assert not re.search(r"\b(sorry|axiom|native_decide)\b", source.replace("#print axioms", ""))
     W = ["a", "the", "um", "so", "C7P1", "don't"]; enc = lambda l: "|".join(x or "-" for x in l) if l else "."; lines, real = [], []
     for _ in range(20000):
@@ -530,6 +563,7 @@ def test_corrected():
         keep = [tuple(s) for s in kit["spans"]]; assert " ".join(t for *_, t in rc.captions(words, keep, F(30))).split() == [w["text"] for w in words]
     print("PASS corrected captions - worked by hand, and 3,000 random kits: words outside places untouched, times in order, captions hold every word")
 
+@needs("say", "kit")
 def test_pass():
     """The whole pass on recorded speech: check, hear again, refuse, fix, then choose takes."""
     a, b = tmp/"p1.aiff", tmp/"p2.aiff"; said = ["The quick brown fox jumps over the lazy dog.", "We sell twelve green apples every morning."]
@@ -556,5 +590,158 @@ def test_pass():
     (out/"takes.json").write_text((out/"takes.json").read_text() + " "); r = sh(TOOL, out, "--use", "1a"); assert r.returncode and "another takes.json" in r.stderr
     print("PASS whole pass - check, hear again, four bad answer files refused, fix, ask with a snippet, chosen takes use the fixed words, first kit unchanged")
 
+# --- found by an outside check, January 2027 ---
+def tone_clip(path, length, tones, noise=0, rate=30, size="160x120", video=("-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p")):
+    """A 0.5 tone at the given (from, to) seconds, over white noise of the given size or over digital silence."""
+    on = "+".join(f"between(t,{float(a)},{float(b)})" for a, b in tones)
+    ff("-f", "lavfi", "-i", f"testsrc=s={size}:r={rate}:d={length}", "-f", "lavfi", "-i", f"aevalsrc='0.5*sin(880*PI*t)*({on})+{noise}*(random(0)*2-1)':s=48000:d={length}",
+       *video, "-c:a", "aac", "-b:a", "192k", path)
+
+def by_hand_clock(f, fps):
+    """Minutes:seconds to the nearest hundredth in whole-number steps, not the tool's way: count whole hundredths, then round on the rest."""
+    whole, rest = divmod(100 * f * fps.denominator, fps.numerator)
+    c = whole + (2 * rest >= fps.numerator); m, c = divmod(c, 6000)
+    return f"{m}:{c // 100:02d}.{c % 100:02d}"
+
+def test_clock():
+    """Times on the page. At 29.97 fps frame 8991 is 8991 * 1001 / 30000 = 299.9997 s, which is 5:00.00 and was printed as 4:60.00."""
+    assert by_hand_clock(8991, F(30000, 1001)) == "5:00.00" and by_hand_clock(1, F(25)) == "0:00.04" and by_hand_clock(1799, F(30)) == "0:59.97"
+    cases = []                                            # the last frame before a whole minute, where it is under half a hundredth away
+    for fps in (F(30000, 1001), F(24000, 1001), F(60000, 1001)):
+        for minute in range(1, 200):
+            f = math.ceil(60 * minute * fps) - 1
+            if 0 < 60 * minute - f / fps < F(1, 200): cases.append((fps, f, f"{minute}:00.00"))
+    assert (F(30000, 1001), 8991, "5:00.00") in cases and len(cases) > 20
+    for n, (fps, f, want) in enumerate(cases[:4] + cases[-2:]):      # through the tool itself: a made-up kit whose doubtful word starts on that frame
+        d = tmp/f"clock{n}"; d.mkdir(); total = f + 100
+        words = [{"text": "hello", "start": 0, "end": 20, "p": 1.0, "phrase": 0}, {"text": "wurld.", "start": f, "end": f + 30, "p": 1.0, "phrase": 0}]
+        (d/"takes.json").write_text(json.dumps({"fps": str(fps), "total": total, "keep": [[0, total]], "words": words, "checks": [[1, 1, "world."]], "loud": [-30] * total, "takes": {"1a": [0, 1]}}))
+        (d/"cut.fcpxml").write_text(f'<fcpxml><sequence><spine><asset-clip name="x" ref="r2" offset="0s" start="0s" duration="{F(total) / fps}s"/></spine></sequence></fcpxml>')
+        r = sh(sys.executable, TOOL, d, "--use", "1a"); assert r.returncode == 0, r.stderr
+        assert r.stdout.strip().splitlines()[-1].endswith(f" at {want}"), (fps, f, want, r.stdout)
+    count = 0
+    for fps in rc.RATES:
+        frames = {f for second in range(0, 3 * 3600 + 1) for f in range(max(0, math.floor(second * fps) - 2), math.floor(second * fps) + 3)}
+        frames |= {rng.randrange(10**7) for _ in range(3000)}
+        for f in frames:
+            got = rc.mmss(f, fps); m = re.fullmatch(r"(\d+):(\d\d)\.(\d\d)", got); count += 1
+            assert m and int(m[2]) < 60 and got == by_hand_clock(f, fps), (f, fps, got)
+            assert abs(int(m[1]) * 60 + F(int(m[2] + m[3]), 100) - f / fps) <= F(1, 200), (f, fps, got)         # reads back to within half a hundredth
+    print(f"PASS clock - {len(cases)} frames just under a whole minute at the NTSC rates, 6 of them through --use; {count:,} frames at 8 rates equal a count in whole numbers, seconds always under 60")
+    if absent("lean"): print(f"SKIP clock against the Lean model - {absent('lean')}"); return
+    some = [(rng.randrange(10**6), fps) for fps in rc.RATES for _ in range(400)] + [(f, fps) for fps, f, _ in cases]
+    r = sh(LEAN, "--run", HERE/"proofs/RoughCut.lean", input="\n".join(f"k {f} {fps.numerator} {fps.denominator}" for f, fps in some)); assert r.returncode == 0, r.stdout + r.stderr
+    answers = [x for x in r.stdout.splitlines() if "axioms" not in x]; assert len(answers) == len(some)
+    for (f, fps), line in zip(some, answers):
+        m, c = map(int, line.split()); assert rc.mmss(f, fps) == f"{m}:{c // 100:02d}.{c % 100:02d}", (f, fps, line)
+    print(f"PASS clock against the Lean model - {len(some):,} frames")
+
+def test_speech_level():
+    """Frame levels made here: a sound of known size on known frames, over a floor that is quieter than the gate for that sound
+    (4% of full scale, or 8% of the sound if it is under half scale). Whatever share of the clip the sound fills, the gate must
+    fall between the two, so exactly the frames with sound count as speech. It used to fall under the floor below a 2% share."""
+    def made(fps, share=None, floor=None):
+        n = rng.randint(300, 20000); few = math.ceil(fps / 4); size = rng.uniform(.02, 1); hand_gate = .04 if size >= .5 else .08 * size
+        m = max(few, round(share * n)) if share else min(n // 2, round(few * math.exp(rng.uniform(0, math.log(n / 2 / few)))))
+        floor = rng.choice([0, rng.uniform(.01, .8) * hand_gate]) if floor is None else floor * hand_gate
+        quiet = [rng.uniform(.5, 1) * floor for _ in range(n - m)]; sound = [rng.uniform(.9, 1) * size for _ in range(m)]
+        clicks = [rng.uniform(size, 1) for _ in range(rng.choice([0, 0, 1, 2]))]       # shorter than a quarter second, so never the speech
+        levels = quiet + sound + clicks; rng.shuffle(levels)
+        return levels, quiet, sound, m / n
+    low = 0; shares = [.005, .01, .015, .019, .021, .025, .05, .1, .3, .5]
+    real = rc.run
+    try:
+        for n in range(3000):                             # through threshold itself, with auto-editor's answer made here
+            levels, quiet, sound, share = made(30, shares[n % 10] if n < 1000 else None, (0, .5)[n % 2] if n < 1000 else None)
+            rc.run = lambda *a: "\n@start\n" + "\n".join(f"{x:.5f}" for x in levels) + "\n"
+            gate = rc.threshold("clip")[0]; low += share < .02
+            assert max(quiet) < gate <= min(sound) - .00001, (n, share, gate, max(quiet), min(sound))
+    finally: rc.run = real
+    for n in range(3000):                                 # every rate: the quarter second is a different number of frames
+        fps = rc.RATES[n % 8]; levels, quiet, sound, share = made(fps); loud, sparse = rc.speech_level(levels, fps)
+        assert max(quiet) < rc.gate(loud) <= min(sound), (n, fps, share)
+        if len(sound) >= .02 * len(levels) + 3: assert not sparse and loud == sorted(levels)[int(.98 * len(levels))], (n, share)      # an ordinary clip is measured as before
+    assert rc.speech_level([], 30) == (0, False) and rc.speech_level([0.0] * 500, 30) == (0, False)                                    # silence is still silence
+    print(f"PASS speech level - 6,000 made-up clips, sound in 0.1% to 50% of the frames ({low} under 2%), over silence and over noise: the gate is between the floor and the sound")
+
+@needs("kit")
+def test_sparse():
+    """A 0.5 tone starting at 10 s of a 60 s clip, filling 0.5% to 50% of it, over faint noise and over digital silence.
+    auto-editor keeps 0.2 s each side, so by hand the cut is 9.8 s to the tone's end + 0.2 s, whatever the share."""
+    for share in (F(1, 200), F(1, 100), F(19, 1000), F(1, 40), F(1, 10), F(1, 2)):
+        for noise in (0.004, 0):
+            stop = 10 + 60 * share; clip, out = tmp/f"sparse {float(share)} {noise}.mp4", tmp/f"sparse {float(share)} {noise}"
+            tone_clip(clip, 60, [(10, stop)], noise)
+            r = sh(TOOL, clip, "--out", out); assert r.returncode == 0, (share, noise, r.stderr)
+            got = sections(out, 30); want = (F(98, 10) * 30, (stop + F(2, 10)) * 30)
+            assert len(got) == 1 and abs(got[0][0] - want[0]) <= 1 and abs(got[0][1] - want[1]) <= 1, (float(share), noise, got, want)
+            assert ("under 2% of the clip" in (out/"next.md").read_text()) == (share < F(2, 100)), (share, noise)
+    print("PASS sparse sound - 12 clips, a tone in 0.5% to 50% of the clip, over noise and over silence: cut within a frame of the hand answer")
+
+@needs("kit")
+def test_sizes_and_rates():
+    """Odd picture sizes, and rates a timeline cannot have. Read back with ffprobe, not with the tool."""
+    def seen(path):
+        v = json.loads(sh("ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=width,height,r_frame_rate,nb_read_frames", "-of", "json", path).stdout)["streams"][0]
+        return v["width"], v["height"], F(v["r_frame_rate"]), int(v["nb_read_frames"])
+    for size, video in (("1280x719", ("-c:v", "mpeg4")), ("321x241", ("-c:v", "mpeg4")), ("320x241", ("-c:v", "mpeg4")), ("321x240", ("-c:v", "mpeg4")), ("1279x720", ("-c:v", "mpeg4")), ("320x240", ("-c:v", "mpeg4"))):
+        clip, out = tmp/f"size{size}.mov", tmp/f"size{size}"; tone_clip(clip, 4, [(1, 3)], size=size, video=video)
+        w, h = map(int, size.split("x")); assert seen(clip)[:2] == (w, h)
+        r = sh(TOOL, clip, "--out", out); assert r.returncode == 0, (size, r.stderr)
+        cw, ch, rate, frames = seen(out/(clip.stem + ".mp4"))
+        assert ch == h - h % 2 and cw % 2 == 0 and abs(cw - F(w * ch, h)) <= 1, (size, cw, ch)      # by hand: an odd height loses a line, and the width is the even number nearest the same shape
+        assert rate == 30 and frames == 120 and sections(out, 30) == [(24, 96, 0)], (size, rate, frames, sections(out, 30))      # 4 s at 30 fps, tone 1-3 s kept with 0.2 s each side
+    for rate, copy, text in ((15, F(24000, 1001), "The clip is 15.00 fps and the copy is 23.98 fps"), (48, F(50), "The clip is 48.00 fps and the copy is 50.00 fps"),
+                             (120, F(60), "The clip is 120.00 fps and the copy is 60.00 fps"), (25, F(25), "The clip is 25.00 fps. Set the editing timeline to match")):
+        clip, out = tmp/f"rate{rate}.mp4", tmp/f"rate{rate}"; tone_clip(clip, 4, [(1, 3)], rate=rate)
+        assert seen(clip)[2] == rate
+        r = sh(TOOL, clip, "--out", out); assert r.returncode == 0, (rate, r.stderr)
+        got = seen(out/(clip.stem + ".mp4")); notes = (out/"next.md").read_text()
+        assert got[2] == copy and abs(got[3] - 4 * copy) <= 1 and text in notes and notes.count("The clip is") == 1, (rate, got, notes)
+    print("PASS sizes and rates - 5 odd picture sizes give an even copy of the same length, 3 unusual rates are reported as they are")
+
+def test_missing():
+    """A listener whose model is there but whose program is not, no ffmpeg, and a script that cannot be read: one clear line, nothing lost."""
+    bin_, models, kit = tmp/"fakebin", tmp/"fakemodels", tmp/"fakekit"
+    for d in (bin_, models, kit): d.mkdir()
+    (bin_/"ffmpeg").write_text(f"#!{sys.executable}\nimport sys\nopen(sys.argv[-1], 'wb').write(b'RIFF')\n")                 # stand-ins: they only make the files the tool reads next
+    (bin_/"whisper-cli").write_text(f"#!{sys.executable}\nimport sys, json\nfor f in sys.argv[1:]:\n    if f.endswith('.wav'): json.dump({{'transcription': [{{'text': ' one too', 'tokens': "
+                                    "[{'text': ' one', 't_dtw': 40, 'p': .9}, {'text': ' too', 't_dtw': 80, 'p': .9}]}]}, open(f + '.json', 'w'))\n")
+    for t in ("ffprobe", "auto-editor"): (bin_/t).write_text("#!/bin/sh\nexit 1\n")
+    for f in bin_.iterdir(): f.chmod(0o755)
+    for m in ("ggml-large-v3-turbo-q5_0.bin", "ggml-base.en.bin", "ggml-large-v3-q5_0.bin", "ggml-medium.en-q5_0.bin", "parakeet-v3-q8.bin"): (models/m).write_text("x")
+    words = [{"text": t, "start": 10 * i, "end": 10 * i + 8, "p": 1.0, "phrase": 0} for i, t in enumerate(("one", "two"))]
+    (kit/"takes.json").write_text(json.dumps({"fps": "30", "total": 60, "keep": [[0, 60]], "words": words, "checks": [], "loud": [-30] * 60, "takes": {"1a": [0, 1]}}))
+    (kit/"clip.mp4").write_text("x"); env = {"PATH": str(bin_), "HOME": str(tmp), "WHISPER_MODELS": str(models)}
+    r = sh(sys.executable, TOOL, kit, "--check", env=env)                                    # parakeet's model without parakeet-cli
+    assert r.returncode == 0 and "Traceback" not in r.stderr, r.stderr
+    assert "parakeet-v3-q8.bin (the parakeet-cli program is missing)" in r.stdout and "doubtful places" in r.stdout, r.stdout
+    heard = json.loads((kit/"check.json").read_text())["heard"]
+    assert {h["tag"] for h in heard} == {"L", "M", "t", "l"} and all(h["text"] == "one too" for h in heard), heard      # the listeners that could run were kept
+    assert "one {1: two T | *too LMtl}" in (kit/"places.txt").read_text()        # by hand: two has .133 - .0497, too has .459 + .268 + .16 + .407 - .0497, over the margin
+    (kit/"check.json").unlink(); (kit/"places.txt").unlink(); (kit/"listen.html").unlink(); held = {f.name: digest(f) for f in kit.iterdir()}
+    (bin_/"whisper-cli").rename(tmp/"whisper-cli")                                            # models, but no program that reads any of them
+    r = sh(sys.executable, TOOL, kit, "--check", env=env); assert r.returncode and r.stderr.startswith("No second listener found") and "whisper-cli program is missing" in r.stderr, r.stderr
+    (tmp/"whisper-cli").rename(bin_/"whisper-cli"); (bin_/"ffmpeg").rename(tmp/"ffmpeg")      # no ffmpeg
+    for how in (["--check"], ["--again", "0.1"]):
+        r = sh(sys.executable, TOOL, kit, *how, env=env); assert r.returncode and r.stderr.strip() == "Missing: ffmpeg. The README says how to install it.", (how, r.stderr)
+    assert held == {f.name: digest(f) for f in kit.iterdir()}
+    (tmp/"ffmpeg").rename(bin_/"ffmpeg")
+    clip = tmp/"any.mp4"; clip.write_text("x"); (tmp/"latin.txt").write_bytes("Caf\xe9 one two three\n".encode("latin-1")); (tmp/"adir").mkdir()
+    for bad, say in (("nope.txt", "cannot be read"), ("latin.txt", "not plain text in UTF-8"), ("adir", "cannot be read")):
+        r = sh(sys.executable, TOOL, clip, "--script", tmp/bad, "--out", tmp/"no", env=env)
+        assert r.returncode and "Traceback" not in r.stderr and say in r.stderr.splitlines()[-1] and not (tmp/"no").exists(), (bad, r.stderr)
+    print("PASS missing things - a listener without its program is left out and named, the others are kept; no ffmpeg and an unreadable script each give one line")
+
+def test_take_memory():
+    """Matching takes kept a tuple for every pair of spoken word and script word. Two small arrays a row hold the same in 5 bytes a pair."""
+    vocab = [f"{a}{b}{c}" for a in "bdfgk" for b in "aeiou" for c in "lm"]; lines = [[rng.choice(vocab) for _ in range(10)] for _ in range(60)]
+    said = [w for _ in range(60) for w in rng.choice(lines)]; rc.align(said[:50], lines)      # 600 spoken words against 600 script words: 360,000 pairs
+    tracemalloc.start(); takes = rc.align(said, lines); peak = tracemalloc.get_traced_memory()[1]; tracemalloc.stop()
+    assert len(takes) >= 50 and all(0 <= a <= b < 600 for _, a, b, _ in takes)
+    assert peak < 360000 * 12, peak                       # it was about 80 bytes a pair
+    print(f"PASS take memory - 600 words against a 600-word script: {peak / 360000:.1f} bytes a pair of words")
+
 if __name__ == "__main__":
+    test_clock(); test_speech_level(); test_missing(); test_take_memory(); test_sparse(); test_sizes_and_rates()
     test_split(); test_numbers(); test_compare(); test_places(); test_guard(); test_suggested_takes(); test_suggest(); test_page(); test_corrected(); test_pass(); test_map(); test_steps_match_lean(); test_choose(); test_cuts(); planted(); random_captions(); test_plain(); test_word_times(); test_differences(); test_speech(); test_full(); test_failures()
