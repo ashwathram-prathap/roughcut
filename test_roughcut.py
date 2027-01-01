@@ -600,7 +600,7 @@ def tone_clip(path, length, tones, noise=0, rate=30, size="160x120", video=("-c:
     """A 0.5 tone at the given (from, to) seconds, over white noise of the given size or over digital silence."""
     on = "+".join(f"between(t,{float(a)},{float(b)})" for a, b in tones)
     ff("-f", "lavfi", "-i", f"testsrc=s={size}:r={rate}:d={length}", "-f", "lavfi", "-i", f"aevalsrc='0.5*sin(880*PI*t)*({on})+{noise}*(random(0)*2-1)':s=48000:d={length}",
-       *video, "-c:a", "aac", "-b:a", "192k", path)
+       *video, *(("-c:a", "aac", "-b:a", "192k") if noise else ("-c:a", "alac")), path)      # ffmpeg's AAC encoder on macOS never finished on exact silence with one short tone; ALAC keeps the silence exact
 
 def by_hand_clock(f, fps):
     """Minutes:seconds to the nearest hundredth in whole-number steps, not the tool's way: count whole hundredths, then round on the rest."""
