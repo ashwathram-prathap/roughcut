@@ -338,6 +338,30 @@ theorem words_near (marks : Cut) : ∀ last, InOrder last marks →
     · have : max (max f last) s = s := by omega
       rw [this]; exact h.2.2
 
+/-! Clock text. Frame `f` at `n/d` frames a second is shown as minutes and hundredths of a second. It is rounded once
+to the nearest hundredth and then split, so the seconds never read 60.00. -/
+def hundredths (f n d : Nat) : Nat := (200 * f * d + n) / (2 * n)
+def clock (f n d : Nat) : Nat × Nat := (hundredths f n d / 6000, hundredths f n d % 6000)
+
+/-- The seconds shown are under 60.00. -/
+theorem clock_under_a_minute (f n d : Nat) : (clock f n d).2 < 6000 := Nat.mod_lt _ (by decide)
+
+/-- Minutes and seconds together are the rounded time: nothing is lost in the split. -/
+theorem clock_whole (f n d : Nat) : (clock f n d).1 * 6000 + (clock f n d).2 = hundredths f n d := by
+  simp only [clock]; omega
+
+/-- The time shown is the nearest hundredth: at most half a hundredth from the true time `100 * f * d / n`. -/
+theorem clock_nearest (f n d : Nat) (h : 0 < n) :
+    2 * n * hundredths f n d ≤ 200 * f * d + n ∧ 200 * f * d + n < 2 * n * hundredths f n d + 2 * n := by
+  have a := Nat.div_add_mod (200 * f * d + n) (2 * n)
+  have b := Nat.mod_lt (200 * f * d + n) (show 0 < 2 * n by omega)
+  simp only [hundredths]; omega
+
+/-- A later frame never shows an earlier time. -/
+theorem clock_in_order (n d : Nat) {f g : Nat} (h : f ≤ g) : hundredths f n d ≤ hundredths g n d := by
+  apply Nat.div_le_div_right
+  have := Nat.mul_le_mul_right d (Nat.mul_le_mul_left 200 h); omega
+
 #print axioms monotone
 #print axioms conserved
 #print axioms normal_speed
@@ -349,6 +373,10 @@ theorem words_near (marks : Cut) : ∀ last, InOrder last marks →
 #print axioms joined_shown
 #print axioms words_in_order
 #print axioms words_near
+#print axioms clock_under_a_minute
+#print axioms clock_whole
+#print axioms clock_nearest
+#print axioms clock_in_order
 
 def pairs : List Nat → Cut
   | a :: b :: r => (a, b) :: pairs r
@@ -383,4 +411,5 @@ def main : IO Unit := do
     | some "j", h :: xs => IO.println (flat (joined h 0 (takesOf xs)))
     | some "d", _ => IO.println (flat (wordTimes 20 (pairs (w.tail.filterMap (·.toInt?.map Int.toNat)))))
     | some "c", h :: total :: xs => IO.println (flat (captions h total (pairs xs)))
+    | some "k", f :: n :: d :: _ => IO.println s!"{(clock f n d).1} {(clock f n d).2}"
     | _, _ => pure ()

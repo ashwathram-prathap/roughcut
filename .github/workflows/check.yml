@@ -1,0 +1,27 @@
+name: check
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lean, so the proofs really run
+        run: |
+          curl -sSfL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.37.1
+          "$HOME/.elan/bin/lean" --version
+      - run: brew install ffmpeg auto-editor whisper-cpp
+      - name: Speech models, so the tests that cut real clips run too
+        uses: actions/cache@v4
+        id: models
+        with:
+          path: ~/Models/whisper
+          key: whisper-models-turbo-q5-base-en
+      - if: steps.models.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/Models/whisper && cd ~/Models/whisper
+          curl -sSfL -O https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
+          curl -sSfL -O https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin
+      - run: python3 -u test_roughcut.py   # -u: each result shows as it happens

@@ -4,13 +4,14 @@
 cut time never puts words out of order, kept and removed time add up to the whole clip, and kept parts play at normal
 speed. Words come in order and none overlaps the next, whatever times the speech model gives. A timeline that is
 accepted has sections in order that do not overlap. Captions stay inside the cut and do not overlap, also after chosen
-takes are joined.
+takes are joined. A time on the page is the nearest hundredth of a second, and its seconds are always under 60.
 
 **Proven in Lean** ([proofs/Fix.lean](proofs/Fix.lean)), for a model of the correction pass: words outside the changed places stay
 the same and in order, every new word was heard by a model or given as a name, and a bad answer stops the whole pass.
 
 **Tested:** the real code agrees with both models on thousands of random cases. Four clips at different frame rates, one of
-them uneven, were cut within a frame of an answer worked out by hand. A short computer-voiced recording kept its
+them uneven, were cut within a frame of an answer worked out by hand. So were 12 clips with a tone in 0.5% to 50% of
+the clip, over faint noise and over silence. Clips with an odd picture size gave an even copy of the same length. A short computer-voiced recording kept its
 words in the right place, and any word heard wrong was on the list to check. Captions are split so that the shortest one is
 up as long as it can be, checked against every other way to split 3,000 random sentences. The rule for when a suggestion may replace
 the caption was worked out by hand and checked in exact fractions on 20,000 random places. It is tested, not proven. The page was run in
@@ -58,6 +59,8 @@ It cannot list a word that every model hears the same wrong way. It adds about 6
 best performance. Nobody checked any of the accuracy numbers by ear. Nothing checks how wide a caption is on screen, and a cut inside
 unbroken speech is only warned about. Read the captions against the sound before you publish.
 
-    python3 test_roughcut.py         # a few minutes; needs Lean 4 in ~/.elan/bin
+    python3 test_roughcut.py         # a few minutes. A test that needs a Mac or Lean 4 prints SKIP where that is missing
     lean proofs/RoughCut.lean
     lean proofs/Fix.lean
+
+Lean 4 is installed with [elan](https://github.com/leanprover/elan), which puts it in ~/.elan/bin.

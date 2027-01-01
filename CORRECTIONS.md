@@ -8,9 +8,13 @@ what you hear. It needs more free downloads, 2.3 GB in all. Leave any out and it
     curl -L -O https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.en-q5_0.bin
     curl -L -o parakeet-v3-q8.bin https://huggingface.co/ggml-org/parakeet-GGUF/resolve/main/ggml-parakeet-tdt-0.6b-v3-q8_0.bin
 
-- `parakeet-v3-q8.bin` is read by the `parakeet-cli` program from whisper.cpp.
+- `parakeet-v3-q8.bin` is read by the `parakeet-cli` program from whisper.cpp. Your install of whisper-cpp may not
+  have it: run `which parakeet-cli`. If that prints nothing, leave this file out.
 - `apple`, Apple's own speech recogniser on a recent macOS. Build it from the roughcut folder with
-  `swiftc -O -parse-as-library apple-listen.swift -o ~/Models/whisper/apple`.
+  `swiftc -O -parse-as-library apple-listen.swift -o ~/Models/whisper/apple`. `swiftc` comes with Apple's command line
+  tools: `xcode-select --install`.
+
+A listener whose file is there but whose program is not is left out, and `--check` names it.
 
 Then:
 

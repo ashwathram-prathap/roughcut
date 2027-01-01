@@ -25,7 +25,7 @@ Set `WHISPER_MODELS` to keep that folder elsewhere. The tool is set up for Engli
 
 | File | What it is |
 |---|---|
-| clip.mp4 | a steady frame rate copy, which the timeline points at |
+| clip.mp4 | a steady frame rate copy, which the timeline points at. A picture over 1920 high is made smaller, and an odd size is made even |
 | cut.fcpxml | the timeline to import, silences out and every take kept |
 | captions.srt | captions of 2 or 3 words that fit that timeline |
 | takes.md | every take of every line, best match first |
