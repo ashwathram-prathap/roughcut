@@ -447,14 +447,42 @@ def test_guard():
     assert model == [x.strip() for x in real] and 1000 < real.count("stop") < 15000
     print("PASS guard - proof has no gaps, 20,000 random cases the same as the Lean model,", real.count("stop"), "of them stopped")
 
+def test_suggest():
+    """Changes only on clear evidence. Expected scores are added up here in exact fractions."""
+    Q = lambda x: F(str(x)); W = dict(L=".459", A=".592", M=".268", P="1.176", t=".16", l=".407", a=".737")
+    assert rc.suggest({"cat": "", "bat": "P"}) == "bat" and rc.suggest({"cat": "", "bat": "A"}) == "cat"          # leads by 1.043, and by .459
+    assert rc.suggest({"um": "", "": "P"}) == "um" and rc.suggest({"um": "t", "": "LP"}) == ""                    # leaving a word out leads by .36 - .083 = .277, and by .819 - .243 = .576
+    for _ in range(20000):
+        reads = list(dict.fromkeys(rng.choice(["", "a", "b c", "d", "e f g"]) for _ in range(rng.randint(2, 5)))); found = dict.fromkeys(reads, "")
+        for t in "LAMPtla": r = rng.choice(reads); found[r] += t * rng.randint(1, 2) + rng.choice(["", "'", "*", "T", "p"])
+        pts = {r: sum(Q(W[c]) for c in W if c in found[r]) - Q(".0497") * len(r.split()) + (Q(".133") if r == reads[0] else 0) - (0 if r else Q(".816")) - (Q(".183") if "P" in found[r] and {"A", "a"} & set(found[r]) else 0) for r in reads}
+        got = rc.suggest(found); lead = {r: pts[r] - pts[reads[0]] for r in reads}; top = max(lead.values())
+        if abs(top - F(1, 2)) > F(1, 10**9): assert got == reads[0] if top < F(1, 2) else lead[got] == top, (found, got, pts)
+        d = rc.doubt(found); share = math.exp(pts[got]) / sum(math.exp(p) for p in pts.values()); assert 0 <= d <= 1 and abs(d - (1 - share)) < 1e-9
+    print("PASS suggest - by hand, and 20,000 random places: the caption stays unless another reading leads by half a point")
+
+def test_page():
+    """The listening page: every place once, most doubtful first, sound times inside the clip, nothing in the text can break out of it."""
+    for _ in range(300):
+        said = lambda: " ".join(rng.choice(["a", "the", "</script>", "don't", '"hi"', "cat"]) for _ in range(rng.randrange(7)))
+        kit = kit_of([said() for _ in range(rng.randint(1, 4))], []); kit["heard"] = [{"tag": t, "text": said(), "from": s[0], "to": s[1], "phrases": [n, n]} for n, s in enumerate(kit["spans"]) for t in "LAP"]
+        folder = tmp/"a page"; folder.mkdir(exist_ok=True); (folder/"my clip #1.mp4").touch(); places = rc.find_places(kit); page = rc.listen_page(folder, kit, places, str)
+        assert page.count("</script>") == 1; data = json.loads(re.search(r"const D=(.*?);const a=", page, re.S)[1]); got = data["places"]
+        assert data["sound"] == "my%20clip%20%231.mp4" and data["key"] == rc.places_key(places) and "'" in data["command"]
+        assert sorted(p["at"] for p in got) == sorted(f"{n}.{i}" for n in places for i, _, _ in places[n])
+        by = {f"{n}.{i}": r for n in places for i, _, r in places[n]}; worry = [rc.doubt(by[p["at"]]) for p in got]; assert worry == sorted(worry, reverse=True)
+        for p in got: assert p["readings"] == list(by[p["at"]]) and p["readings"][p["pick"]] == rc.suggest(by[p["at"]]) and 0 <= p["from"] < p["to"]
+    print("PASS listening page - 300 random kits: every place once, most doubtful first")
+
 def test_corrected():
     kit = kit_of(["so the cat sat", "", "we can go"], [(0, "L", "so the cat sat down"), (0, "A", "so the bat sat down"), (1, "A", "um yes"), (1, "L", ""), (2, "L", "we can't go"), (2, "A", "we can go")])
     places = rc.find_places(kit)
     assert places == {0: [(2, 3, {"cat": "L", "bat": "A"}), (4, 4, {"": "", "down": "LA"})], 1: [(0, 0, {"": "L", "um yes": "A"})], 2: [(1, 2, {"can": "A", "can't": "L"})]}, places
     text = lambda ans, names=(): " ".join(w["text"] for w in rc.corrected(kit, places, ans, names)[0])
-    # by hand from the weights: cat .05+1 < bat 1.25; down 2.25 > nothing .05-.75; um yes 1.25 > .05+1-.75; can .05+1.25 > can't 1
-    assert text({}) == "so the bat sat down um yes we can go"
+    # by hand from the weights: bat .592 leads the caption's cat .459+.133 by nothing, so cat stays; down 1.051 beats nothing .133-.816; um yes .592-.099 beats .459+.133-.816 by .717; can .725 > can't .459
+    assert text({}) == "so the cat sat down um yes we can go"
     assert text({(0, 2): "=", (0, 4): "-", (1, 0): "?", (2, 1): "can't"}) == "so the cat sat um yes we can't go"
+    assert text({(0, 2): "bat"}) == "so the bat sat down um yes we can go"                                  # a given answer is always obeyed
     assert text({(0, 2): "Kat"}, ["Kat"]) == "so the Kat sat down um yes we can go"
     for bad in ({(0, 2): "hat"}, {(0, 1): "bat"}, {(9, 0): "-"}):
         try: text(bad); assert False, bad
@@ -508,4 +536,4 @@ def test_pass():
     print("PASS whole pass - check, hear again, four bad answer files refused, fix, ask with a snippet, chosen takes use the fixed words, first kit unchanged")
 
 if __name__ == "__main__":
-    test_split(); test_numbers(); test_compare(); test_places(); test_guard(); test_corrected(); test_pass(); test_map(); test_steps_match_lean(); test_choose(); test_cuts(); planted(); random_captions(); test_plain(); test_word_times(); test_differences(); test_speech(); test_full(); test_failures()
+    test_split(); test_numbers(); test_compare(); test_places(); test_guard(); test_suggest(); test_page(); test_corrected(); test_pass(); test_map(); test_steps_match_lean(); test_choose(); test_cuts(); planted(); random_captions(); test_plain(); test_word_times(); test_differences(); test_speech(); test_full(); test_failures()

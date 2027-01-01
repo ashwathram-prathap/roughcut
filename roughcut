@@ -3,7 +3,7 @@
 
 ./roughcut CLIP [--script FILE] [--names "Ada, Qiskit"] [--out DIR]
 ./roughcut DIR --use 1a 2b 3a      the final cut and its captions, from the takes chosen in DIR/takes.md, in that order
-./roughcut DIR --check             more speech models listen; every doubtful place goes in DIR/places.txt (slow: about a minute per minute)
+./roughcut DIR --check             more speech models listen; open DIR/listen.html to hear every doubtful place and pick (slow: about a minute per minute)
 ./roughcut DIR --again 7.23 9.4-6  hears those words again, wider and slower, and adds what it heard to the places
 ./roughcut DIR --fix ANSWERS       writes captions-fixed.srt. ANSWERS starts with the first line of places.txt, then has lines "7.23: answer".
                                        An answer must be something a listener heard there, or one of --names. "-" nothing, "=" keep, "?" ask.
@@ -14,13 +14,14 @@ sentences are grouped as takes. DIR must not exist yet (default <clip>-rough in 
 a name that is not said can be written in by mistake. A second speech model listens too, and only words the two
 hear differently are listed for checking.
 All times are whole frames of the MP4 copy. `keep` is the list of (start, stop) frames left in the cut."""
-import argparse, array, copy as copies, hashlib, json, math, os, re, shutil, subprocess, sys, tempfile
+import argparse, array, copy as copies, hashlib, json, math, os, re, shlex, shutil, subprocess, sys, tempfile
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from difflib import SequenceMatcher
 from fractions import Fraction as F
 from itertools import combinations
 from pathlib import Path
+from urllib.parse import quote
 MODELS = Path(os.environ.get("WHISPER_MODELS") or Path.home()/"Models/whisper").expanduser()
 MODEL, SECOND = MODELS/"ggml-large-v3-turbo-q5_0.bin", MODELS/"ggml-base.en.bin"      # writes the captions; only checks them
 RATES = [F(24000, 1001), F(24), F(25), F(30000, 1001), F(30), F(50), F(60000, 1001), F(60)]
@@ -599,20 +600,32 @@ def relisten(kit, wav, spots, tmp, prompt="", widths=WIDTHS, who=AGAIN):
                 if (c, d) == (a, b): got[s].append(h)
     return got
 
-WEIGHTS = {"L": 1, "A": 1.25, "P": .9, "M": .05, "t": .05, "l": 1.05, "a": 1.6, "": .05}   # fitted on practice talk; "" is the caption itself
-NOTHING = .75                                                                              # how much more it takes to leave words out
+# How much each listener's word counts, fitted on practice talk. "own" is the caption itself, "" is leaving words out, "AP" is Apple and Parakeet together, "word" is each word.
+WEIGHTS = {"L": .459, "A": .592, "M": .268, "P": 1.176, "t": .16, "l": .407, "a": .737, "own": .133, "": -.816, "AP": -.183, "word": -.0497}
+MARGIN = .5         # a caption is changed only if another reading beats it by this much
+
+def scores(found):
+    """Evidence for each reading. Relistened windows (marked ' or *, or several of one kind) count once for each listener."""
+    own, out = next(iter(found)), {}
+    for t in found:
+        who = set(found[t]); out[t] = sum(WEIGHTS[c] for c in who & set("LAMPtla")) + WEIGHTS["word"] * len(t.split())
+        out[t] += WEIGHTS["own"] * (t == own) + WEIGHTS[""] * (not t) + WEIGHTS["AP"] * (bool(who & set("Aa")) and "P" in who)
+    return out
 
 def suggest(found):
-    """The answer most listeners back. Relistened windows (marked ' or *, or several of one kind) count once for each listener."""
-    own = next(iter(found))
-    def backed(text): return sum(WEIGHTS.get(t, 0) for t in {c for c in found[text] if c.isalpha()} | ({""} if text == own else set())) - (NOTHING if not text else 0)
-    return max(found, key=lambda t: (backed(t), t == own))
+    """The reading with the most evidence, or the caption as it is unless that one is clearly better."""
+    s, own = scores(found), next(iter(found)); best = max(found, key=lambda t: (s[t], t == own))
+    return best if s[best] - s[own] >= MARGIN else own
+
+def doubt(found):
+    """0 to 1: how likely the suggestion is wrong, going by the evidence alone. Only good for putting places in order."""
+    s = scores(found); top = max(s.values()); return 1 - math.exp(s[suggest(found)] - top) / sum(math.exp(x - top) for x in s.values())
 
 def read_answers(text):
     """Lines "phrase.word: answer". "-" is nothing, "?" asks, "=" keeps what is written. # starts a comment."""
     out = {}
     for n, line in enumerate(text.splitlines(), 1):
-        line = line.split("#")[0].strip()
+        line = re.split(r"(?:^|\s)#(?:\s|$)", line)[0].strip()
         if not line: continue
         m = re.fullmatch(r"(\d+)\.(\d+):\s*(.+)", line)
         if not m: raise ValueError(f"line {n} is not \"phrase.word: answer\": {line}")
@@ -634,7 +647,7 @@ def places_key(places):
     return hashlib.sha256(json.dumps([[n, i, j, list(r)] for n in sorted(places) for i, j, r in places[n]]).encode()).hexdigest()[:10]
 
 def show_places(heard, places, clock):
-    page = [f"places: {places_key(places)}", "# {word: readings}. * is what will be written unless you answer. ? after a word: all agreed, but the caption model was unsure.",
+    page = [f"places: {places_key(places)}", "# {word: readings}. * is what will be written unless you answer. It is the caption as it was, unless the other reading has clearly more evidence. ? after a word: all agreed, but the caption model was unsure.",
             "# Letters are listeners: T turbo, L large, M medium, A Apple, P Parakeet. Small letter: slowed down.", ""]
     for n, (a, _) in enumerate(heard["spans"]):
         ws, at, line = [w for w in heard["words"] if w["phrase"] == n], 0, []
@@ -645,6 +658,38 @@ def show_places(heard, places, clock):
             line.append("{" + f"{i}: " + " | ".join(f"{'*' if t == pick else ''}{t or '-'} {tags(t)}" for t in found) + "}")
         page.append(f"[{n}] {clock(a)} " + " ".join(line + [*map(sure, range(at, len(ws)))]))
     return "\n".join(page) + "\n"
+
+PAGE = """<!doctype html><meta charset="utf-8"><title>Listen to the doubtful words</title>
+<style>:root{color-scheme:light dark}body{font:17px/1.5 system-ui;max-width:42em;margin:2em auto;padding:0 1em}li{margin:1em 0;padding:.4em .8em;border-left:4px solid #8886}li.now{border-color:#e33}li.done{opacity:.55}
+button{font:inherit;margin:.2em .3em .2em 0;padding:.2em .7em}button.on{background:#e33;color:#fff}input{font:inherit;width:11em}code{user-select:all}</style>
+<h1>Listen to the doubtful words</h1><p>Most doubtful first, so you can stop early. Red is what will be written. <b>Space</b> plays again, a <b>number</b> picks, <b>Enter</b> goes on.</p>
+<audio id="a" preload="auto"></audio><ol id="l"></ol><p><button id="s">Save answers.txt</button></p><p>Then run: <code id="c"></code></p>
+<script>const D=/*DATA*/;const a=document.getElementById("a"),l=document.getElementById("l"),pick={},typed={};let now=-1,stop=0;a.src=D.sound;
+const play=i=>{const p=D.places[i];[...l.children].forEach((e,k)=>{e.classList.toggle("now",k==i);if(k==now&&k!=i)e.classList.add("done")});now=i;l.children[i].scrollIntoView({block:"center"});stop=p.to;a.currentTime=p.from;a.play()};
+a.ontimeupdate=()=>{if(a.currentTime>=stop)a.pause()};
+const show=()=>{D.places.forEach((p,i)=>[...l.children[i].querySelectorAll(".r")].forEach((b,k)=>b.classList.toggle("on",!typed[i]&&k==(pick[i]??p.pick))));
+const n=Object.values(typed).filter(Boolean);document.getElementById("c").textContent=D.command+(n.length?' --names "'+n.join(", ")+'"':"")};
+const choose=(i,k)=>{if(k<D.places[i].readings.length){pick[i]=k;delete typed[i];l.children[i].querySelector("input").value="";show()}};
+D.places.forEach((p,i)=>{const e=document.createElement("li"),add=(t,x,f,c)=>{const b=document.createElement(t);b.textContent=x;b.onclick=f;b.className=c||"";e.append(b);return b};add("button","\u25b6 "+p.clock,()=>play(i));
+add("span",p.before+" [ ... ] "+p.after);e.append(document.createElement("br"));p.readings.forEach((r,k)=>add("button",(k+1)+". "+(r||"(nothing said)"),()=>choose(i,k),"r"));
+const t=document.createElement("input");t.placeholder="or type what you hear";t.oninput=()=>{typed[i]=t.value.replace(/[",#$`\\\\]/g,"").trim();show()};e.append(t);l.append(e)});show();
+document.onkeydown=e=>{if(e.target.tagName=="INPUT"&&e.key!="Enter")return;if(e.key==" "&&now>=0)play(now);else if(e.key=="Enter"){if(now+1<D.places.length)play(now+1)}else if(now>=0&&e.key>="1"&&e.key<="9")choose(now,e.key-1);else return;e.preventDefault()};
+document.getElementById("s").onclick=()=>{const t=D.places.flatMap((p,i)=>typed[i]?[p.at+": "+typed[i]]:i in pick?[p.at+": "+(p.readings[pick[i]]||"-")]:[]);
+const u=document.createElement("a");u.href=URL.createObjectURL(new Blob(["places: "+D.key+"\\n"+t.join("\\n")+"\\n"],{type:"text/plain"}));u.download="answers.txt";u.click()};</script>
+"""
+
+def listen_page(folder, heard, places, clock):
+    """A page that plays each doubtful place and takes a click for an answer. It works offline and sends nothing."""
+    fps, rows = F(heard["fps"]), []
+    for n in places:
+        ws = [w["text"] for w in heard["words"] if w["phrase"] == n]
+        for i, j, found in places[n]:
+            a, b = place_time(heard, n, i, j); reads = list(found)
+            rows.append((-doubt(found), n, i, {"at": f"{n}.{i}", "clock": clock(a), "from": max(0, float(a / fps) - 1.2), "to": float(max(a, b) / fps) + 1.2,
+                         "before": " ".join(ws[max(0, i - 5):i]), "after": " ".join(ws[j:j + 5]), "readings": reads, "pick": reads.index(suggest(found))}))
+    data = {"key": places_key(places), "sound": quote(the_copy(folder).name), "command": f"{shlex.quote(str(Path(__file__).resolve()))} {shlex.quote(str(folder))} --fix ~/Downloads/answers.txt",
+            "places": [r[3] for r in sorted(rows, key=lambda r: r[:3])]}
+    return PAGE.replace("/*DATA*/", json.dumps(data).replace("<", "\\u003c"))
 
 def the_copy(folder):
     found = list(folder.glob("*.mp4"))
@@ -667,9 +712,9 @@ def check(folder, names=""):
     (folder/"check.json").write_text(json.dumps(heard)); write_places(folder, heard)
 
 def write_places(folder, heard):
-    fps, places = F(heard["fps"]), find_places(heard)
-    (folder/"places.txt").write_text(show_places(heard, places, lambda f: f"{int(f / fps) // 60}:{float(f / fps) % 60:05.2f}"))
-    print(f"{sum(map(len, places.values()))} places to read in {folder/'places.txt'}")
+    fps, places = F(heard["fps"]), find_places(heard); clock = lambda f: f"{int(f / fps) // 60}:{float(f / fps) % 60:05.2f}"
+    (folder/"places.txt").write_text(show_places(heard, places, clock)); (folder/"listen.html").write_text(listen_page(folder, heard, places, clock))
+    print(f"{sum(map(len, places.values()))} doubtful places. Open {folder/'listen.html'} to hear each one and pick. The same list as text: {folder/'places.txt'}")
 
 def again(folder, spots, names=""):
     """Hears chosen words again in several widths, and adds what was heard to the places."""

@@ -43,8 +43,8 @@ out of unbroken speech, the tool prints CHECK BY EAR with the time.
 
 ## Correct the captions
 
-An optional second pass. More speech models listen, the tool lists every place they disagree, and a person or an AI assistant
-picks the reading that makes sense. It needs more free downloads, 2.3 GB in all. Leave any out and it uses the ones it finds.
+An optional second pass. More speech models listen, the tool makes a page of every place they disagree, and you click
+what you hear. It needs more free downloads, 2.3 GB in all. Leave any out and it uses the ones it finds.
 
     cd ~/Models/whisper
     curl -L -O https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin
@@ -57,13 +57,17 @@ picks the reading that makes sense. It needs more free downloads, 2.3 GB in all.
 
 Then:
 
-    ./roughcut clip-rough --check             # lists doubtful places in places.txt, the suggested reading starred
+    ./roughcut clip-rough --check             # makes listen.html, a page of the doubtful places
     ./roughcut clip-rough --again 7.23 9.4-6  # listens to those words again, wider and slower
     ./roughcut clip-rough --fix answers.txt   # writes captions-fixed.srt, and --use then takes its words from there
 
-answers.txt starts with the first line of places.txt. Each line after that is a place and its answer, such as `7.23: program`.
+Open `listen.html` in a browser. It works offline and lists the most doubtful places first. Each one plays about a second either
+side of the word. Click a reading or type what you hear, save answers.txt, and run the command the page shows. Places you skip
+take the suggestion. That is the caption as it was, unless another reading has clearly more evidence behind it.
+
+The same list is in places.txt, to answer by hand or with an AI assistant. answers.txt starts with the first line of places.txt. Each line after that is a place and its answer, such as `7.23: program`.
 Write `=` to keep the words, `-` for nothing said, or `?` to get a sound snippet to listen to. An answer must be something a
-model heard there, or one of `--names`, so nothing can be invented. Places left out take the starred reading.
+model heard there, or one of `--names`, so nothing can be invented. Places left out take the starred reading. A comment starts with `#` and a space.
 
 ## What was checked
 
@@ -79,7 +83,9 @@ the same and in order, every new word was heard by a model or given as a name, a
 **Tested:** the real code agrees with both models on thousands of random cases. Four clips at different frame rates, one of
 them uneven, were cut within a frame of an answer worked out by hand. A short computer-voiced recording kept its
 words in the right place, and any word heard wrong was on the list to check. Captions are split so that the shortest one is
-up as long as it can be, checked against every other way to split 3,000 random sentences.
+up as long as it can be, checked against every other way to split 3,000 random sentences. The rule for when a suggestion may replace
+the caption was worked out by hand and checked in exact fractions on 20,000 random places. It is tested, not proven. The page was run in
+Chrome on one real clip: it played from and stopped at the right times, and its saved answers were accepted.
 
 **Measured, captions without the correction pass** (December 2026, on an M5 Mac), on about 9.5 minutes of three openly licensed
 English videos, against subtitles that Claude corrected from the text: 0.9% of words wrong. The timing rule put 94% of words
@@ -96,10 +102,28 @@ the answers, and they were frozen before the human transcripts were opened:
 | Casual chat between two people | 910 | 122 | 76 |
 | All | 3,571 | 245 (6.9%) | 181 (5.1%) |
 
-These counts are strict. They include spelling differences and places where the transcript tidied up what was said, so the
-true number is lower, but nobody has listened to find out by how much. The pass also made 27 right words wrong. In the chat it kept more
-"um" and repeated words than before, 63 against 43. So it helps, and it does not make captions free of mistakes. It cannot list a word that every
-model hears the same wrong way, which happens most with names and small words. It adds about 65 to 110 seconds of listening per minute of speech.
+These counts are strict. They include spelling differences and places where the transcript tidied up what was said. That version
+also made 27 right words wrong, and in the chat it kept more "um" and repeated words than before, 63 against 43.
+
+**Measured, the version here,** which changes a word only on stronger evidence and needs no answers. Its weights were set on the
+recordings above and on two others, then it was run on six new ones:
+
+| Speech | Words | Wrong before | Wrong after | Right words made wrong |
+|---|---|---|---|---|
+| Four video clips | 2,597 | 89 (3.4%) | 71 (2.7%) | 13 |
+| Two casual chats | 2,546 | 356 (14.0%) | 308 (12.1%) | 37 |
+| All | 5,143 | 445 (8.7%) | 379 (7.4%) | 50 |
+
+One caution: the weights and the limit were frozen before these transcripts were opened, but the choice to ship this variant, without
+an assistant's answers, was made after seeing the scores. A close variant that was frozen and scored once got 383 to 385.
+
+**How many are real mistakes.** Claude sorted the differences that the frozen variant left in the four video clips, by what
+the listeners heard and by meaning. 15 were real mistakes, 18 were unclear, 26 were places where the human captions were wrong or
+tidied, and 14 were only spelling. So the true rate there is between 1 word in 173 and 1 in 79. Nobody has listened to settle it.
+
+**How much the page catches.** On those four clips it held 14 of the 15 real mistakes, at about 12 places per minute of video. The top
+5 per minute held 8 of the 15. The full-page figure was worked out after the scores were seen. So go through the whole page.
+It cannot list a word that every model hears the same wrong way. It adds about 65 to 110 seconds of listening per minute of speech.
 
 **Not checked:** the correction pass on a clip with a script, real voices in noisy rooms, and whether the suggested take is the
 best performance. Nobody checked any of the accuracy numbers by ear. Nothing checks how wide a caption is on screen, and a cut inside
