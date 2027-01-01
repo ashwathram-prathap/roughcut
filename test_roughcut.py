@@ -213,6 +213,20 @@ def random_captions():
                               and (i == len(words) - 1 or w["text"].endswith(".") or words[i+1]["phrase"] != w["phrase"])})
     print("PASS captions - 1000 random cuts: in order, no overlap, inside the cut, 2 to 3 words, none lost")
 
+def test_split():
+    """Every way to cut a sentence into 1, 2 or 3 word captions, listed here by recursion. By hand: words at 0, 0, 1, 9 and 12, the next
+    sentence at 30. 2 then 3 words gives 1 and 29 frames. 3 then 2 gives 9 and 21, so that one."""
+    assert rc.split([0, 0, 1, 9, 12, 30]) == [(0, 3), (3, 5)] and rc.split([5, 9]) == [(0, 1)] and rc.split([5]) == []
+    def ways(n): return [[]] if n == 0 else [[k] + r for k in (1, 2, 3) if k <= n for r in ways(n - k)]
+    for _ in range(3000):
+        n = rng.randint(1, 12); at = sorted(rng.choices(range(rng.choice([8, 60, 300])), k=n + 1)); got = rc.split(at)
+        def shortest(sizes):
+            ends = [sum(sizes[:i]) for i in range(len(sizes) + 1)]; return min(at[b] - at[a] for a, b in zip(ends, ends[1:]))
+        fair = [w for w in ways(n) if 1 not in w or n == 1]; few = min(map(len, fair)); sizes = [b - a for a, b in got]
+        assert sizes in fair and len(sizes) == few and [i for a, b in got for i in range(a, b)] == list(range(n)), (at, got)
+        assert shortest(sizes) == max(shortest(w) for w in fair if len(w) == few), (at, got)
+    print("PASS caption split - 3,000 random sentences: no other way to split keeps the shortest caption up longer")
+
 def check_captions(text, words, length, alone=()):
     ms = lambda s: sum(int(x) * k for x, k in zip(re.split("[:,]", s), (3600000, 60000, 1000, 1)))
     blocks = [b.split("\n") for b in text.strip().split("\n\n")]; last, n = 0, 0
@@ -353,5 +367,145 @@ def test_failures():
     r = sh(TOOL, tmp, "--use", "1a", "--names", "Ada"); assert r.returncode and "--use needs" in r.stderr, r.stderr
     print("PASS failures - silent, no sound, wrong type, missing file, missing tools: clear message, nothing left behind")
 
+# --- correction pass ---
+def kit_of(phrases_, heard, fps=30):
+    """A kit by hand: each word lasts 10 frames, each phrase starts 30 frames after the last one's end."""
+    words, spans, at = [], [], 0
+    for n, text in enumerate(phrases_):
+        a = at
+        for t in text.split(): words.append({"text": t, "start": at, "end": at + 10, "p": 1.0, "phrase": n}); at += 10
+        at = max(at, a + 20); spans.append([a, at]); at += 30
+    return {"fps": str(fps), "spans": spans, "words": words, "heard": [{"tag": t, "text": x, "from": spans[n][0], "to": spans[n][1], "phrases": [n, n]} for n, t, x in heard]}
+
+def test_numbers():
+    """Every pair worked out by hand: what was said, and the digits it means."""
+    for said, means in (("144p", "144 p"), ("a hundred and 40 4 p", "144 p"), ("one forty four p", "144 p"), ("two thousand fifteen", "2015"), ("twenty fifteen", "2015"), ("a hundred thousand people", "100000 people"),
+                        ("3 million 200 thousand", "3200000"), ("fifteen hundred dollars", "1500 dollars"), ("$1,500", "1500 dollars"), ("a thousand and one", "1001"), ("a dog", "a dog"), ("a dog and 2 cats", "a dog and 2 cats"), ("gonna", "going to")):
+        assert "".join(rc.spoken(rc.parts(said))) == means.replace(" ", ""), (said, rc.spoken(rc.parts(said)), means)
+    for n in range(1000):                                                          # numbers written out by a rule of its own, not the tool's table
+        ones = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(); tens = "0 0 twenty thirty forty fifty sixty seventy eighty ninety".split()
+        small = lambda m: ones[m] if m < 20 else tens[m // 10] + (" " + ones[m % 10] if m % 10 else "")
+        text = small(n) if n < 100 else ones[n // 100] + " hundred" + (" and " + small(n % 100) if n % 100 else "")
+        assert rc.spoken(rc.parts(text)) == [str(n)], (text, rc.spoken(rc.parts(text)))
+    print("PASS numbers - 13 worked by hand, 0 to 999 in words")
+
+def test_compare():
+    """The comparison against a plain search of every alignment, and its differences must rebuild the other reading."""
+    from functools import lru_cache
+    for _ in range(4000):
+        a, b = ([rng.choice("abcd") for _ in range(rng.randrange(7))] for _ in "ab"); loose = rng.choice([(False, False), (True, False), (False, True), (True, True)])
+        @lru_cache(None)
+        def least(i, j):                                                           # cheapest way to finish from here
+            if j == len(b) and (loose[1] or i == len(a)): return 0
+            ways = [(a[i] != b[j]) * 4 + least(i + 1, j + 1)] if i < len(a) and j < len(b) else []
+            return min(ways + ([3 + least(i + 1, j)] if i < len(a) else []) + ([3 + least(i, j + 1)] if j < len(b) else []))
+        best = min(least(i, 0) for i in (range(len(a) + 1) if loose[0] else [0]))
+        lo, hi, diff = rc.compare(a, b, loose); out, at, cost = [], lo, 0
+        for i, j, k, l in diff:
+            assert at <= i <= j <= hi; out += a[at:i]; assert len(out) == k; out += b[k:l]; at = j; n, m = j - i, l - k; cost += min(4 * min(n, m) + 3 * abs(n - m), 3 * (n + m))
+        assert out + a[at:hi] == b and cost == best, (a, b, loose, diff, cost, best)
+    print("PASS comparison - 4,000 random pairs, as cheap as a full search finds, differences rebuild the other reading")
+
+def test_places():
+    words = "so the code base costs 20 bucks and i know".split()
+    assert rc.line_up(words, [("A", "So the codebase costs $20 and I know.", 0, 10, False, False)]) == [(5, 7, {"20 bucks": "", "$20": "A"})]
+    assert rc.line_up(words, [("A", "so the code base costs twenty bucks and uh i know", 0, 10, False, False)]) == [(8, 8, {"": "", "uh": "A"})]
+    assert rc.line_up(words, [("A", "ase costs 20 books and i kn", 3, 10, True, True)]) == [(6, 7, {"bucks": "", "books": "A"})]       # cut words at the edges of a window are not trusted
+    got = rc.line_up("oh no".split(), [("A", "oh no no", 0, 2, False, False)]); assert len(got) == 1 and len(rc.apply_fixes("oh no".split(), got, {0: list(got[0][2])[1]})) == 3
+    for _ in range(3000):                                                          # one listener: taking its reading at every place gives its words back
+        W = ["a", "the", "um", "so", "cat", "don't", "code"]; words, other = ([rng.choice(W) for _ in range(rng.randrange(10))] for _ in "ab")
+        places = rc.line_up(words, [("A", " ".join(other), 0, len(words), False, False)]); ends = [(-1, -1)] + [(i, j) for i, j, _ in places]
+        assert all(b[0] > a[1] for a, b in zip(ends[1:], ends[2:])), places       # never touching, so no word is answered twice
+        full = rc.apply_fixes(words, places, {q: next(t for t, g in p[2].items() if "A" in g) for q, p in enumerate(places)})
+        assert [t for t, _ in full] == other, (words, other, places)
+    k = {"words": [{"text": t, "phrase": n} for n, p in enumerate(["it is odd", "", "what now"]) for t in p.split()], "heard": [{"tag": "A", "text": "it is so odd what", "phrases": [0, 2], "words": [0, 1], "open": [False, True]}]}
+    assert [rc.readings(k, n)[0][1] for n in range(3)] == ["it is so odd", "", "what"]           # by hand: cut where the phrases meet
+    for _ in range(5000):                                                          # a window over several phrases: every heard word goes to one phrase, in order
+        said = [[rng.choice(W) for _ in range(rng.randrange(5))] for _ in range(4)]; sizes = [len(p) for p in said]; text = [rng.choice(W) for _ in range(rng.randrange(9))]
+        k = {"words": [{"text": t, "phrase": n} for n, p in enumerate(said) for t in p], "heard": [{"tag": "A", "text": " ".join(text), "phrases": [0, 3], "words": [rng.randint(0, sizes[0]), rng.randint(0, sizes[3])], "open": [rng.random() < .5, rng.random() < .5]}]}
+        got = [rc.readings(k, n)[0] for n in range(4)]; assert " ".join(g[1] for g in got).split() == text, (k, got)
+        rc.line_up(said[1], rc.readings(k, 1))
+    print("PASS places - 5 worked by hand, 3,000 random pairs, 5,000 windows over several phrases")
+
+def test_guard():
+    """The real guard against the Lean model of it, and the proof itself."""
+    lean = Path.home()/".elan/bin/lean"; proof = HERE/"proofs/Fix.lean"; source = re.sub(r"/-.*?-/", "", proof.read_text(), flags=re.S)
+    assert not re.search(r"\b(sorry|axiom|native_decide)\b", source.replace("#print axioms", ""))
+    W = ["a", "the", "um", "so", "C7P1", "don't"]; enc = lambda l: "|".join(x or "-" for x in l) if l else "."; lines, real = [], []
+    for _ in range(20000):
+        words = [rng.choice(W) for _ in range(rng.randrange(9))]; at, places = 0, []; names = [rng.choice(["Stella", "the um"])] if rng.random() < .4 else []
+        for _ in range(rng.randrange(4)):
+            i = rng.randint(at, len(words)); j = rng.randint(i, min(len(words), i + 3)); own = " ".join(words[i:j]); i = max(0, i - 1) if rng.random() < .06 else i      # sometimes overlapping
+            heard = [own] + [" ".join(rng.choice(W) for _ in range(rng.randrange(4))) for _ in range(rng.randrange(3))]; r = rng.random()
+            places.append((i, j, heard, None if r < .25 else rng.choice(heard) if r < .85 else rng.choice(names) if names and r < .95 else "zzz")); at = j
+        lines.append("\t".join([enc(names), enc(words)] + [x for i, j, h, a in places for x in (str(i), str(j), enc(h), "?" if a is None else a or "-")]))
+        try: real.append("ok " + " ".join(f"{t}@{'new' if k is None else k}" for t, k in rc.apply_fixes(words, [(i, j, dict.fromkeys(h, "T")) for i, j, h, _ in places], {q: p[3] for q, p in enumerate(places)}, names)))
+        except ValueError: real.append("stop")
+    r = subprocess.run([lean, "--run", proof], input="\n".join(lines), capture_output=True, text=True); assert r.returncode == 0, r.stderr
+    used = set(re.findall(r"propext|Classical\.choice|Quot\.sound|sorryAx|\w*[Aa]x\w*", " ".join(re.findall(r"depends on axioms: \[(.*?)\]", r.stdout + r.stderr, re.S)))); assert used <= {"propext", "Classical.choice", "Quot.sound"} and (r.stdout + r.stderr).count("axioms") == 5, r.stdout[:900]
+    model = [x.strip() for x in r.stdout.split("\n") if x.startswith("ok") or x == "stop"]
+    assert model == [x.strip() for x in real] and 1000 < real.count("stop") < 15000
+    print("PASS guard - proof has no gaps, 20,000 random cases the same as the Lean model,", real.count("stop"), "of them stopped")
+
+def test_corrected():
+    kit = kit_of(["so the cat sat", "", "we can go"], [(0, "L", "so the cat sat down"), (0, "A", "so the bat sat down"), (1, "A", "um yes"), (1, "L", ""), (2, "L", "we can't go"), (2, "A", "we can go")])
+    places = rc.find_places(kit)
+    assert places == {0: [(2, 3, {"cat": "L", "bat": "A"}), (4, 4, {"": "", "down": "LA"})], 1: [(0, 0, {"": "L", "um yes": "A"})], 2: [(1, 2, {"can": "A", "can't": "L"})]}, places
+    text = lambda ans, names=(): " ".join(w["text"] for w in rc.corrected(kit, places, ans, names)[0])
+    # by hand from the weights: cat .05+1 < bat 1.25; down 2.25 > nothing .05-.75; um yes 1.25 > .05+1-.75; can .05+1.25 > can't 1
+    assert text({}) == "so the bat sat down um yes we can go"
+    assert text({(0, 2): "=", (0, 4): "-", (1, 0): "?", (2, 1): "can't"}) == "so the cat sat um yes we can't go"
+    assert text({(0, 2): "Kat"}, ["Kat"]) == "so the Kat sat down um yes we can go"
+    for bad in ({(0, 2): "hat"}, {(0, 1): "bat"}, {(9, 0): "-"}):
+        try: text(bad); assert False, bad
+        except ValueError: pass
+    words, slots, asked = rc.corrected(kit, places, {(1, 0): "?"})
+    assert slots == [0, 1, 2, 3, 3, None, None, 4, 5, 6] and [(a, b) for a, b, _ in asked] == [(5, 7)]
+    for bad in ("3: um", "3.1 um", "3.1: um\n3.1: uh", "3.1:"):
+        try: rc.read_answers(bad); assert False, bad
+        except ValueError: pass
+    assert rc.read_answers("# note\n3.1: um yeah  # why\n\n 4.0: -\n") == {(3, 1): "um yeah", (4, 0): "-"}
+    W = ["a", "the", "um", "so", "cat", "don't", "code"]; said = lambda: " ".join(rng.choice(W) for _ in range(rng.randrange(8)))
+    for _ in range(3000):
+        kit = kit_of([said() for _ in range(rng.randint(1, 4))], []); kit["heard"] = [{"tag": t, "text": said() if rng.random() < .5 else " ".join(w["text"] for w in kit["words"] if w["phrase"] == n), "from": s[0], "to": s[1], "phrases": [n, n]} for n, s in enumerate(kit["spans"]) for t in "LAP"]
+        places = rc.find_places(kit); same = rc.corrected(kit, places, {(n, i): "=" for n in places for i, _, _ in places[n]})
+        assert same[0] == kit["words"] and same[1] == list(range(len(kit["words"])))                           # "keep" everywhere changes nothing at all
+        ans = {(n, i): rng.choice([*(t or "-" for t in r), "?", "="]) for n in places for i, _, r in places[n] if rng.random() < .7}; words, slots, asked = rc.corrected(kit, places, ans)
+        inside = {k for n in places for i, j, _ in places[n] for k in range(i, j)}; number = {}
+        for k, w in enumerate(kit["words"]): number.setdefault(w["phrase"], []).append(k)
+        safe = [w for n in number for q, k in enumerate(number[n]) if not any(i <= q < j for i, j, _ in places[n]) for w in [kit["words"][k]]]
+        left = iter(words); assert all(any(w is x for x in left) for w in safe)                                  # words outside places: the same ones, in order, times too
+        for w in words: a, b = kit["spans"][w["phrase"]]; assert a <= w["start"] <= w["end"] <= b, (w, a, b)
+        assert all(x["start"] <= y["start"] for x, y in zip(words, words[1:])), words
+        real = [s for s in slots if s is not None]; assert real == sorted(real) and len(slots) == len(words)
+        keep = [tuple(s) for s in kit["spans"]]; assert " ".join(t for *_, t in rc.captions(words, keep, F(30))).split() == [w["text"] for w in words]
+    print("PASS corrected captions - worked by hand, and 3,000 random kits: words outside places untouched, times in order, captions hold every word")
+
+def test_pass():
+    """The whole pass on recorded speech: check, hear again, refuse, fix, then choose takes."""
+    a, b = tmp/"p1.aiff", tmp/"p2.aiff"; said = ["The quick brown fox jumps over the lazy dog.", "We sell twelve green apples every morning."]
+    for f, t in ((a, said[0]), (b, said[1])): sh("/usr/bin/say", "-v", "Samantha", "-o", f, t)
+    clip = tmp/"pass.mov"; ff("-i", a, "-i", b, "-f", "lavfi", "-i", "testsrc=s=180x320:r=30:d=9", "-filter_complex", "[0]aresample=48000,apad=pad_dur=1.5[x];[1]aresample=48000[y];[x][y]concat=n=2:v=0:a=1[s]", "-map", "2:v", "-map", "[s]", "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", clip)
+    out = tmp/"passkit"; r = sh(TOOL, clip, "--out", out); assert r.returncode == 0, r.stderr
+    r = sh(TOOL, out, "--fix", tmp/"none.txt"); assert r.returncode and "Traceback" not in r.stderr
+    held = {p.name: digest(p) for p in out.iterdir()}; r = sh(TOOL, out, "--check")
+    if "No second listener" in r.stderr: print("SKIP whole pass - no second listener on this Mac. Set ROUGHCUT_MODELS"); return
+    assert r.returncode == 0, r.stderr
+    r = sh(TOOL, out, "--again", "0.3"); assert r.returncode == 0 and "fox" in r.stdout, (r.stdout, r.stderr)
+    for bad in ("0.99", "7.1", "fox"): r = sh(TOOL, out, "--again", bad); assert r.returncode and "Traceback" not in r.stderr, r.stderr
+    top = (out/"places.txt").read_text().splitlines()[0]; answers = tmp/"answers.txt"
+    for text in ("places: 0000000000\n", top + "\n0.3: wolf\n", top + "\n5.5: -\n", "0.3: -\n"):       # an old list, a word nobody heard, no such place, no first line
+        answers.write_text(text); r = sh(TOOL, out, "--fix", answers); assert r.returncode and "Traceback" not in r.stderr and not (out/"fixed.json").exists(), (text, r.stderr)
+    kit = json.loads((out/"check.json").read_text()); kit["heard"].append({**kit["heard"][0], "tag": "A", "text": said[0].replace("fox", "box")}); (out/"check.json").write_text(json.dumps(kit))     # a listener that misheard
+    places = rc.find_places(kit); answers.write_text(f"places: {rc.places_key(places)}\n0.3: ?\n"); r = sh(TOOL, out, "--fix", answers); assert r.returncode == 0 and "ASK: 0.3" in r.stdout, r.stderr
+    flat = lambda p: " ".join(x for c in p.read_text().strip().split("\n\n") for x in rc.plain(c.split("\n")[2]))
+    assert flat(out/"captions-fixed.srt") in {" ".join(rc.plain(" ".join(said).replace("fox", w))) for w in ("fox", "box")} and (out/"ask/0.3.wav").stat().st_size > 10000
+    answers.write_text(f"places: {rc.places_key(places)}\n0.3: =\n"); r = sh(TOOL, out, "--fix", answers); assert r.returncode == 0 and "ASK" not in r.stdout and not (out/"ask.txt").exists(), r.stdout
+    assert flat(out/"captions-fixed.srt") == " ".join(rc.plain(" ".join(said))), flat(out/"captions-fixed.srt")
+    r = sh(TOOL, out, "--use", "2a", "1a"); assert r.returncode == 0 and "correction pass" in r.stdout and flat(out/"chosen-1.srt") == " ".join(rc.plain(said[1] + " " + said[0])), (r.stdout, r.stderr)
+    assert all(digest(out/n) == h for n, h in held.items())                        # the first kit is as it was
+    (out/"takes.json").write_text((out/"takes.json").read_text() + " "); r = sh(TOOL, out, "--use", "1a"); assert r.returncode and "another takes.json" in r.stderr
+    print("PASS whole pass - check, hear again, four bad answer files refused, fix, ask with a snippet, chosen takes use the fixed words, first kit unchanged")
+
 if __name__ == "__main__":
-    test_map(); test_steps_match_lean(); test_choose(); test_cuts(); planted(); random_captions(); test_plain(); test_word_times(); test_differences(); test_speech(); test_full(); test_failures()
+    test_split(); test_numbers(); test_compare(); test_places(); test_guard(); test_corrected(); test_pass(); test_map(); test_steps_match_lean(); test_choose(); test_cuts(); planted(); random_captions(); test_plain(); test_word_times(); test_differences(); test_speech(); test_full(); test_failures()

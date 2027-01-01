@@ -3,17 +3,23 @@
 
 ./roughcut CLIP [--script FILE] [--names "Ada, Qiskit"] [--out DIR]
 ./roughcut DIR --use 1a 2b 3a      the final cut and its captions, from the takes chosen in DIR/takes.md, in that order
+./roughcut DIR --check             more speech models listen; every doubtful place goes in DIR/places.txt (slow: about a minute per minute)
+./roughcut DIR --again 7.23 9.4-6  hears those words again, wider and slower, and adds what it heard to the places
+./roughcut DIR --fix ANSWERS       writes captions-fixed.srt. ANSWERS starts with the first line of places.txt, then has lines "7.23: answer".
+                                       An answer must be something a listener heard there, or one of --names. "-" nothing, "=" keep, "?" ask.
+                                       Places without an answer take the starred reading. Asked places get a sound snippet in DIR/ask.
 FILE has one spoken line per text line; blank lines and # headings are ignored. Without it, repeated
 sentences are grouped as takes. DIR must not exist yet (default <clip>-rough in the current folder). The clip is only read.
 --names lists the people, brands and terms said in this clip, so they are spelled right. Leave it out if unsure:
 a name that is not said can be written in by mistake. A second speech model listens too, and only words the two
 hear differently are listed for checking.
 All times are whole frames of the MP4 copy. `keep` is the list of (start, stop) frames left in the cut."""
-import argparse, array, copy as copies, json, math, os, re, shutil, subprocess, sys, tempfile
+import argparse, array, copy as copies, hashlib, json, math, os, re, shutil, subprocess, sys, tempfile
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from difflib import SequenceMatcher
 from fractions import Fraction as F
+from itertools import combinations
 from pathlib import Path
 MODELS = Path(os.environ.get("WHISPER_MODELS") or Path.home()/"Models/whisper").expanduser()
 MODEL, SECOND = MODELS/"ggml-large-v3-turbo-q5_0.bin", MODELS/"ggml-base.en.bin"      # writes the captions; only checks them
@@ -254,17 +260,29 @@ def suggested(takes):
     return takes[:3] if len(takes) > 2 and wrong[2] <= wrong[1] else takes[:2]
 
 # --- captions ---
+def split(at):
+    """Word starts of one sentence, then the time the next one starts. As few captions as 3 words each allow, none with one
+    word unless the sentence has one, divided so that the shortest caption is up for as long as it can be."""
+    n = len(at) - 1; k = -(-n // 3); best = None
+    if n < 2: return [(0, n)] if n else []
+    for twos in combinations(range(k), 3 * k - n):                    # at most two captions have 2 words, the rest 3
+        cuts = [0]
+        for j in range(k): cuts.append(cuts[-1] + (2 if j in twos else 3))
+        up = min(at[b] - at[a] for a, b in zip(cuts, cuts[1:]))
+        if best is None or up > best[0]: best = up, cuts
+    return list(zip(best[1], best[1][1:]))
+
 def captions(words, keep, fps):
     """(start, end, text) in frames of the cut, 2 or 3 words each. Only a one-word sentence stands alone."""
     groups = [[]]
     for i, w in enumerate(words):
         if i and (w["phrase"] != words[i - 1]["phrase"] or SENTENCE_END.search(words[i - 1]["text"])): groups.append([])
         groups[-1].append(w)
-    chunks = []
-    for g in groups:
-        k = -(-len(g) // 3)
-        for j in range(k): chunks.append(g[j * len(g) // k:(j + 1) * len(g) // k])
-    total, n = sum(b - a for a, b in keep), len(chunks)
+    total, chunks = sum(b - a for a, b in keep), []
+    for g, after in zip(groups, groups[1:] + [[]]):
+        at = [new_time(w["start"], keep) for w in g] + [new_time(after[0]["start"], keep) if after else total]
+        chunks += [g[a:b] for a, b in split(at)]
+    n = len(chunks)
     if n > total: raise SystemExit("More captions than frames.")
     starts = []
     for i, c in enumerate(chunks):                        # each starts at least a frame after the last, inside the cut
@@ -318,6 +336,10 @@ def choose(folder, names):
     try: kit = json.loads((folder/"takes.json").read_text())
     except FileNotFoundError: raise SystemExit(f"{folder} has no takes.json, so it is not a kit from this version of roughcut. Make the kit again.")
     if "loud" not in kit: raise SystemExit(f"{folder} was made by an older roughcut. Make the kit again.")
+    if (folder/"fixed.json").exists():
+        fixed = json.loads((folder/"fixed.json").read_text())
+        if fixed["from"] != hashlib.sha256((folder/"takes.json").read_bytes()).hexdigest(): raise SystemExit("fixed.json was made from another takes.json. Run --fix again, or remove fixed.json.")
+        kit = fixed; print("Words from the correction pass.")
     fps, keep, words, takes = F(kit["fps"]), [tuple(k) for k in kit["keep"]], kit["words"], kit["takes"]
     wrong = [n for n in names if n not in takes]
     if wrong: raise SystemExit(f"No take called {', '.join(wrong)}. The takes are {', '.join(takes)}.")
@@ -354,6 +376,377 @@ def choose(folder, names):
 def seconds(frames, fps):
     x = F(frames) / fps
     return f"{x.numerator}/{x.denominator}s"
+
+# --- correction pass (model and proof of the guard: proofs/Fix.lean) ---
+# Every listener's reading of a phrase is lined up against the caption words. Where any of them differ is a "place".
+# A place is named phrase.word, like 7.23. Only places can change, and only to something a listener heard there or a given name.
+SAME = {"ok": "okay", "alright": "all right", "wanna": "want to", "gonna": "going to", "gotta": "got to", "kinda": "kind of", "cuz": "because", "cause": "because",
+        "mmhmm": "mm hmm", "mhm": "mm hmm", "uhhuh": "uh huh", "mmm": "mm", "hm": "hmm", "ohh": "oh", "ahh": "ah", "umm": "um", "uhm": "um", "er": "uh", "erm": "um"}
+FILLERS = {"um", "uh", "mm", "hmm", "huh", "ah", "oh", "eh"}
+SCALE = {"hundred": 100, "thousand": 1000, "million": 10**6, "billion": 10**9}
+
+def parts(text):
+    """Words in the form listeners are compared in: gonna and going to, 144p and 144 p are the same."""
+    text = re.sub(r"(?<=\d)\.(?=\d)", " point ", re.sub(r"(?<=\d)(?=(?!st\b|nd\b|rd\b|th\b|s\b)[A-Za-z])", " ", text))
+    return [q for p in plain(text) for q in SAME.get(p, p).split()]
+
+def spoken(words):
+    """Numbers said in any way become one number: a hundred and 40 4, 1 44 and 144 are 144."""
+    out, i = [], 0
+    isnum = lambda k: k < len(words) and words[k].isdigit()
+    while i < len(words):
+        start = i; i += words[i] == "a" and i + 1 < len(words) and words[i + 1] in SCALE
+        if not (isnum(i) or words[i] in SCALE): out.append(words[start]); i = start + 1; continue
+        said, total, group = "", 0, None
+        while i < len(words):
+            w = words[i]
+            if w in SCALE:
+                if w == "hundred": group = (group or 1) * 100
+                else: total, group = total + (1 if group is None else group) * SCALE[w], None
+            elif w == "and" and words[i - 1] in SCALE and isnum(i + 1): pass
+            elif isnum(i):
+                n = int(w)
+                if group is None and (not total or n < 1000) : group = n if total or n or len(w) == 1 else None
+                elif group and group % 100 == 0 and words[i - 1] in ("hundred", "and") and n < 100: group += n
+                elif group and group % 10 == 0 and 20 <= group % 100 <= 90 and 1 <= n <= 9 and len(w) == 1: group += n
+                else: said, total, group = said + str(total + (group or 0)), 0, n
+                if group is None: said += w
+            else: break
+            i += 1
+        out.append(said + (str(total + (group or 0)) if total or group is not None else ""))
+    return out
+
+def key(text): return "".join(spoken(parts(text)))
+
+def compare(a, b, loose=(False, False)):
+    """Where b differs from a: [(i, j, k, l)], a[i:j] heard as b[k:l]. loose: b may start or stop part way through a for free."""
+    n, m = len(a), len(b)
+    c = [[3 * j + (0 if loose[0] else 3 * i) if not i or not j else 0 for j in range(m + 1)] for i in range(n + 1)]
+    for i in range(1, n + 1):
+        row, up, x = c[i], c[i - 1], a[i - 1]
+        for j in range(1, m + 1): row[j] = min(up[j - 1] + (0 if x == b[j - 1] else 4), up[j] + 3, row[j - 1] + 3)
+    i, j, out, end = n, m, [], None
+    if loose[1]:
+        i = min(range(n + 1), key=lambda k: (c[k][m], -k))
+    hi = i
+    while i or j or end:
+        if not j and loose[0] or not (i or j):
+            if end: out.append((i, end[0], j, end[1])); end = None
+            break
+        if i and j and a[i - 1] == b[j - 1] and c[i][j] == c[i - 1][j - 1]:
+            if end: out.append((i, end[0], j, end[1])); end = None
+            i -= 1; j -= 1; continue
+        end = end or (i, j)
+        if i and j and c[i][j] == c[i - 1][j - 1] + 4: i -= 1; j -= 1
+        elif i and c[i][j] == c[i - 1][j] + 3: i -= 1
+        else: j -= 1
+    return i, hi, out[::-1]
+
+def line_up(words, heard):
+    """Places in one phrase. words: caption words. heard: [(tag, text, first, last, open at start, open at end)], the caption words the listener had in
+    its window. What a window cut from running speech heard at its own edge is not trusted. Returns [(i, j, {reading: tags})], first reading the caption's."""
+    own = [(p, n) for n, w in enumerate(words) for p in parts(w)]; a = [p for p, _ in own]
+    first = lambda n: next((k for k, (_, o) in enumerate(own) if o >= n), len(own))
+    edge = {0, len(a)} | {k for k in range(1, len(own)) if own[k][1] != own[k - 1][1]}
+    known = []
+    for tag, text, x, y, *loose in heard:
+        other = [(p, k, w) for k, w in enumerate(text.split()) for p in parts(w)]; b = [p for p, *_ in other]
+        lo = first(x); got = compare(a[lo:first(y)], b, loose)
+        start, stop, diff = got[0] + lo, got[1] + lo, [(i + lo, j + lo, k, l) for i, j, k, l in got[2]]
+        if loose[0] and diff and diff[0][2] == 0: start = diff[0][1]; cut = diff.pop(0); base = cut[3] - cut[1]
+        else: base = -start
+        if loose[1] and diff and diff[-1][3] == len(b): stop = diff.pop()[0]
+        if start < stop or not (loose[0] or loose[1]): known.append((tag, other, start, stop, base, diff))
+    def at(d, base, x, right):
+        for i, j, k, l in d:
+            if j < x or j == x and (right or j > i): base = l - j
+        return x + base
+    spans = sorted({(i, j) for *_, d in known for i, j, _, _ in d})
+    while True:
+        merged = []
+        for i, j in spans:
+            if merged and i <= merged[-1][1]: merged[-1][1] = max(j, merged[-1][1])
+            else: merged.append([i, j])
+        wide = []
+        for i, j in merged:                                   # whole words only, on both sides
+            while i not in edge: i -= 1
+            while j not in edge: j += 1
+            for _, other, lo, hi, base, d in known:
+                if not (lo <= i and j <= hi): continue
+                k, l = at(d, base, i, False), at(d, base, j, True)
+                if 0 < k < len(other) and other[k][1] == other[k - 1][1] and i > lo: i -= 1
+                if 0 < l < len(other) and other[l][1] == other[l - 1][1] and j < hi: j += 1
+            wide.append((i, j))
+        if wide == [tuple(s) for s in merged]: break
+        spans = sorted(set(wide))
+    out = []
+    for i, j in wide:
+        x = own[i][1] if i < len(own) else len(words); y = own[j - 1][1] + 1 if j > i else x
+        said = " ".join(words[x:y]); forms = {key(said): [said, ""]}
+        for tag, other, lo, hi, base, d in known:
+            if not (lo <= i and j <= hi): continue
+            k, l = at(d, base, i, False), at(d, base, j, True)
+            text = " ".join(dict((n, w) for _, n, w in other[k:l]).values())
+            forms.setdefault(key(text), [text, ""])[1] += tag
+        if len(forms) > 1: out.append((x, y, {t: g for t, g in forms.values()}))
+    return out
+
+def apply_fixes(words, places, answers, names=()):
+    """The guard. words: list of texts. places: [(first, stop, readings)] in order, not overlapping. answers: {place number: text, or None to ask}.
+    Gives the new texts as [(text, old word number or None)], or raises ValueError. Words outside answered places are copied as they are."""
+    out, at = [], 0
+    for n in answers:
+        if not 0 <= n < len(places): raise ValueError(f"there is no place {n}")
+    for n, (i, j, readings) in enumerate(places):
+        if not at <= i <= j <= len(words): raise ValueError("places overlap or run past the end")
+        out += [(words[k], k) for k in range(at, i)]; text = answers.get(n); at = j
+        if text is None: out += [(words[k], k) for k in range(i, j)]; continue
+        if text not in readings and text not in names: raise ValueError(f"nobody heard \"{text}\" there, and it is not a given name. Heard: {' | '.join(r or '-' for r in readings)}")
+        out += [(w, None) for w in text.split()] if text != " ".join(words[i:j]) else [(words[k], k) for k in range(i, j)]
+    return out + [(words[k], k) for k in range(at, len(words))]
+
+def readings(kit, n):
+    """What each listener heard in phrase n, in the form line_up takes. A reading across several phrases is cut where the phrases meet."""
+    by = {}
+    for w in kit["words"]: by.setdefault(w["phrase"], []).append(w["text"])
+    out = []
+    for h in kit["heard"]:
+        a, b = h["phrases"]
+        if not a <= n <= b: continue
+        x, y = h.get("words", (0, len(by.get(b, [])))); loose = h.get("open", (False, False)); text = h["text"]
+        if a < b:
+            sizes = [len(by.get(p, [])) for p in range(a, b + 1)]; words = sum((by.get(p, []) for p in range(a, b + 1)), [])[x:sum(sizes[:-1]) + y]
+            own = [(p, k) for k, w in enumerate(words) for p in parts(w)]; other = [(p, k) for k, w in enumerate(text.split()) for p in parts(w)]
+            lo, hi, d = compare([p for p, _ in own], [p for p, _ in other], loose)
+            def cut(word):                                    # where this caption word starts, in the other reading
+                e = next((k for k, (_, o) in enumerate(own) if o >= word), len(own)); base = -lo
+                for i, j, k, l in d:
+                    if j <= e: base = l - j
+                    elif i < e: q = k + round((e - i) * (l - k) / (j - i)); return other[q][1] if q < len(other) else len(text.split())
+                return other[max(0, e + base)][1] if other and e + base < len(other) else len(text.split())
+            before = sum(sizes[:n - a]) - x
+            k, l = (0 if n == a else cut(before)), (len(text.split()) if n == b else cut(before + sizes[n - a]))
+            text = " ".join(text.split()[k:l]); loose = (loose[0] and n == a, loose[1] and n == b); x, y = (x if n == a else 0), (y if n == b else sizes[n - a])
+        out.append((h["tag"], text, x, y, *loose))
+    return out
+
+def find_places(kit):
+    """{phrase: [(first, stop, readings)]}, word numbers counted inside the phrase."""
+    by = {}
+    for w in kit["words"]: by.setdefault(w["phrase"], []).append(w["text"])
+    last = max([h["phrases"][1] for h in kit["heard"]] + list(by), default=-1)
+    return {n: line_up(by.get(n, []), readings(kit, n)) for n in range(last + 1)}
+
+SPEECH = {"L": "ggml-large-v3-q5_0.bin", "M": "ggml-medium.en-q5_0.bin", "T": "ggml-large-v3-turbo-q5_0.bin", "P": "parakeet-v3-q8.bin", "A": "apple"}
+DTW = {"T": "large.v3.turbo", "L": "large.v3", "M": "medium.en"}
+DEEP = [("L", 1), ("A", 1), ("M", 1), ("P", 1), ("t", .8), ("l", .8), ("a", .8)]        # the first listening. Small letter: slowed down
+AGAIN = [("T", 1), ("L", 1), ("A", 1), ("P", 1), ("t", .8), ("l", .8), ("a", .8), ("p", .8), ("l", .65)]
+WIDTHS = [.8, 2.5, 6]       # seconds of sound kept on each side of a place when it is heard again
+
+def model(tag):
+    """Where a speech model is, or None. Extra folders can be given in ROUGHCUT_MODELS."""
+    return next((f for d in [MODELS, *filter(None, os.environ.get("ROUGHCUT_MODELS", "").split(":"))] if (f := Path(d)/SPEECH[tag.upper()]).is_file()), None)
+
+def listen(tag, speed, wav, windows, tmp, prompt=""):
+    """What one listener hears in each (from, to) window, in seconds of wav."""
+    files = []
+    for n, (a, b) in enumerate(windows):
+        files.append(f"{tmp}/{tag}{speed}-{n}.wav")
+        run("ffmpeg", "-v", "error", "-y", "-ss", a, "-t", b - a, "-i", wav, "-af", (f"atempo={speed}," if speed != 1 else "") + f"adelay={int(LEAD * 1000)}:all=1,apad=pad_dur=0.8", "-ar", "16000", "-ac", "1", files[-1])
+    out, who = [], tag.upper()
+    for at in range(0, len(files), 100):
+        some = files[at:at + 100]
+        if who == "P": out += [run("parakeet-cli", "-m", model(tag), "-np", "-f", f) for f in some]
+        elif who == "A":
+            r = subprocess.run([str(model(tag)), *some], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
+            if r.returncode: raise SystemExit(f"Apple's listener failed: {r.stderr.strip()[-300:]}")
+            out += [Path(f + ".apple.txt").read_text() for f in some]
+        else:
+            run("whisper-cli", "-m", model(tag), "-l", "en", "-sns", "-ojf", "-np", "-dtw", DTW[who], "-nfa", *(["--prompt", prompt, "--carry-initial-prompt"] if prompt else []), *some)
+            out += [" ".join(w["text"] for w in read_words(json.loads(Path(f + ".json").read_text(errors="replace")), 0, 0, 10**9, 30)) for f in some]
+    return [" ".join(t.split()) for t in out]
+
+def window(kit, start, stop):
+    """Caption words a listener could hear between two frames, as a reading without its text."""
+    fps, spans = F(kit["fps"]), kit["spans"]; slack = float(fps) * .5
+    inside = [n for n, (a, b) in enumerate(spans) if a < stop and b > start]
+    a, b = inside[0], inside[-1]; opens, closes = start > spans[a][0] + fps / 10, stop < spans[b][1] - fps / 10
+    left = [w for w in kit["words"] if w["phrase"] == a]; right = [w for w in kit["words"] if w["phrase"] == b]
+    x = sum(w["end"] < start - slack for w in left) if opens else 0
+    y = sum(w["start"] < stop + slack for w in right) if closes else len(right)
+    return {"from": start, "to": stop, "phrases": [a, b], "words": [x, max(y, x) if a == b else y], "open": [bool(opens), bool(closes)]}
+
+def place_time(kit, n, x, y):
+    """Frames a place covers. Where nothing is written, the gap it would go in."""
+    ws = [w for w in kit["words"] if w["phrase"] == n]; a, b = kit["spans"][n]
+    if x < y: return ws[x]["start"], ws[y - 1]["end"]
+    return (ws[x - 1]["end"] if x else a), (ws[x]["start"] if x < len(ws) else b)
+
+def relisten(kit, wav, spots, tmp, prompt="", widths=WIDTHS, who=AGAIN):
+    """Hears each (phrase, first, stop) again and adds what was heard to the kit. Returns the new readings by spot."""
+    fps, end = F(kit["fps"]), kit["spans"][-1][1]; windows = []
+    for s, (n, x, y) in enumerate(spots):
+        a, b = place_time(kit, n, x, y)
+        for w in widths: windows.append((s, max(0, round(a - w * fps)), min(end, round(b + w * fps))))
+    got = {s: [] for s in range(len(spots))}; once = sorted({(a, b) for _, a, b in windows})
+    for tag, speed in who:
+        if not model(tag): continue
+        for (a, b), text in zip(once, listen(tag, speed, wav, [(float(a / fps), float(b / fps)) for a, b in once], tmp, prompt if tag.upper() in DTW else "")):
+            h = {"tag": tag if speed in (1, .8) else tag + "'", "text": text, **window(kit, a, b)}
+            if prompt and tag.upper() in DTW: h["tag"] += "*"
+            kit["heard"].append(h)
+            for s, c, d in windows:
+                if (c, d) == (a, b): got[s].append(h)
+    return got
+
+WEIGHTS = {"L": 1, "A": 1.25, "P": .9, "M": .05, "t": .05, "l": 1.05, "a": 1.6, "": .05}   # fitted on practice talk; "" is the caption itself
+NOTHING = .75                                                                              # how much more it takes to leave words out
+
+def suggest(found):
+    """The answer most listeners back. Relistened windows (marked ' or *, or several of one kind) count once for each listener."""
+    own = next(iter(found))
+    def backed(text): return sum(WEIGHTS.get(t, 0) for t in {c for c in found[text] if c.isalpha()} | ({""} if text == own else set())) - (NOTHING if not text else 0)
+    return max(found, key=lambda t: (backed(t), t == own))
+
+def read_answers(text):
+    """Lines "phrase.word: answer". "-" is nothing, "?" asks, "=" keeps what is written. # starts a comment."""
+    out = {}
+    for n, line in enumerate(text.splitlines(), 1):
+        line = line.split("#")[0].strip()
+        if not line: continue
+        m = re.fullmatch(r"(\d+)\.(\d+):\s*(.+)", line)
+        if not m: raise ValueError(f"line {n} is not \"phrase.word: answer\": {line}")
+        k = int(m[1]), int(m[2])
+        if k in out: raise ValueError(f"{m[1]}.{m[2]} is answered twice")
+        out[k] = m[3].strip()
+    return out
+
+# --- correction steps on a kit ---
+def check_file(folder):
+    """The kit and its listeners' readings, if they still belong together."""
+    try: kit, heard = json.loads((folder/"takes.json").read_text()), json.loads((folder/"check.json").read_text())
+    except FileNotFoundError as e: raise SystemExit(f"{folder} has no {Path(e.filename).name}. " + ("Run --check first." if e.filename.endswith("check.json") else "It is not a roughcut kit."))
+    if heard["words"] != kit["words"]: raise SystemExit("The captions changed after --check. Run --check again.")
+    return kit, heard
+
+def places_key(places):
+    """A short mark for one list of places, so old answers are not used on a new list."""
+    return hashlib.sha256(json.dumps([[n, i, j, list(r)] for n in sorted(places) for i, j, r in places[n]]).encode()).hexdigest()[:10]
+
+def show_places(heard, places, clock):
+    page = [f"places: {places_key(places)}", "# {word: readings}. * is what will be written unless you answer. ? after a word: all agreed, but the caption model was unsure.",
+            "# Letters are listeners: T turbo, L large, M medium, A Apple, P Parakeet. Small letter: slowed down.", ""]
+    for n, (a, _) in enumerate(heard["spans"]):
+        ws, at, line = [w for w in heard["words"] if w["phrase"] == n], 0, []
+        sure = lambda k: ws[k]["text"] + ("?" if ws[k]["p"] < .35 else "")
+        for i, j, found in places[n]:
+            pick, own = suggest(found), next(iter(found)); line += map(sure, range(at, i)); at = j
+            tags = lambda t: "".join(dict.fromkeys(("T" if t == own else "") + "".join(c for c in found[t] if c.isalpha())))
+            line.append("{" + f"{i}: " + " | ".join(f"{'*' if t == pick else ''}{t or '-'} {tags(t)}" for t in found) + "}")
+        page.append(f"[{n}] {clock(a)} " + " ".join(line + [*map(sure, range(at, len(ws)))]))
+    return "\n".join(page) + "\n"
+
+def the_copy(folder):
+    found = list(folder.glob("*.mp4"))
+    if len(found) != 1: raise SystemExit(f"{folder} should hold exactly one MP4 copy.")
+    return found[0]
+
+def check(folder, names=""):
+    """Every listener hears every phrase. Writes check.json and places.txt."""
+    try: kit = json.loads((folder/"takes.json").read_text())
+    except FileNotFoundError: raise SystemExit(f"{folder} has no takes.json, so it is not a roughcut kit.")
+    fps = F(kit["fps"]); spans = phrases([tuple(k) for k in kit["keep"]], fps); heard = {"fps": kit["fps"], "spans": spans, "words": kit["words"], "heard": []}
+    who = [w for w in DEEP if model(w[0])]; lost = sorted({SPEECH[t.upper()] for t, _ in DEEP if not model(t)})
+    if not any(t.upper() != "T" for t, _ in who): raise SystemExit(f"No second listener found in {MODELS} or ROUGHCUT_MODELS: {', '.join(lost)}.")
+    with tempfile.TemporaryDirectory() as tmp:
+        run("ffmpeg", "-v", "error", "-i", the_copy(folder), "-vn", "-ac", "1", "-ar", "16000", f"{tmp}/all.wav")
+        for tag, speed in who:
+            for n, text in enumerate(listen(tag, speed, f"{tmp}/all.wav", [(float(a / fps), float(b / fps)) for a, b in spans], tmp, names if tag.upper() in DTW else "")):
+                heard["heard"].append({"tag": tag, "text": text, "from": spans[n][0], "to": spans[n][1], "phrases": [n, n]})
+    if lost: print(f"NOT HEARD BY: {', '.join(lost)}. The weights were fitted with all of them, so read the places with more care.")
+    (folder/"check.json").write_text(json.dumps(heard)); write_places(folder, heard)
+
+def write_places(folder, heard):
+    fps, places = F(heard["fps"]), find_places(heard)
+    (folder/"places.txt").write_text(show_places(heard, places, lambda f: f"{int(f / fps) // 60}:{float(f / fps) % 60:05.2f}"))
+    print(f"{sum(map(len, places.values()))} places to read in {folder/'places.txt'}")
+
+def again(folder, spots, names=""):
+    """Hears chosen words again in several widths, and adds what was heard to the places."""
+    kit, heard = check_file(folder); places, wanted = find_places(heard), []
+    for s in spots:
+        m = re.fullmatch(r"(\d+)\.(\d+)(?:-(\d+))?", s)
+        if not m: raise SystemExit(f"{s} is not phrase.word or phrase.first-stop.")
+        n, x = int(m[1]), int(m[2]); size = sum(w["phrase"] == n for w in heard["words"])
+        y = int(m[3]) if m[3] else next((j for i, j, _ in places.get(n, []) if i == x), x + 1)
+        if n not in places or not x <= y <= size: raise SystemExit(f"There is no {s}.")
+        wanted.append((n, x, y))
+    with tempfile.TemporaryDirectory() as tmp:
+        run("ffmpeg", "-v", "error", "-i", the_copy(folder), "-vn", "-ac", "1", "-ar", "16000", f"{tmp}/all.wav")
+        got = relisten(heard, f"{tmp}/all.wav", wanted, tmp, names)
+    for s, (n, x, y) in enumerate(wanted):
+        print(f"{n}.{x} now: {' '.join([w['text'] for w in heard['words'] if w['phrase'] == n][x:y]) or '-'}"); seen = {}
+        for h in got[s]: seen.setdefault(h["text"], []).append(f"{h['tag']}{float((h['to'] - h['from']) / F(heard['fps'])):.1f}s")
+        for text, tags in seen.items(): print(f"   {', '.join(tags)}: {text or '-'}")
+    (folder/"check.json").write_text(json.dumps(heard)); write_places(folder, heard)
+
+def corrected(heard, places, answers, names=()):
+    """The captions after the guard. answers: {(phrase, word): text}, "-", "=" or "?". A place without one takes the suggestion.
+    Returns the new words, the old word each one stands at (None: a phrase that had none), and the asked places as (first, stop, place) in new words."""
+    fps = F(heard["fps"]); lost = [f"{n}.{x}" for n, x in answers if not any(i == x for i, _, _ in places.get(n, []))]
+    if lost: raise ValueError(f"there is no place {', '.join(lost)}")
+    out, slots, asked, base = [], [], [], 0
+    for n in range(len(heard["spans"])):
+        ws = [w for w in heard["words"] if w["phrase"] == n]; here = places.get(n, []); chosen = {}
+        for q, (i, j, found) in enumerate(here):
+            a = answers.get((n, i)); own = next(iter(found))
+            chosen[q] = suggest(found) if a in (None, "?") else own if a == "=" else "" if a == "-" else a
+        try: fixed = apply_fixes([w["text"] for w in ws], here, chosen, names)
+        except ValueError as e: raise ValueError(f"phrase {n}: {e}")
+        at = 0
+        for q, (i, j, found) in enumerate(here + [(len(ws), len(ws), None)]):
+            while at < len(fixed) and fixed[at][1] is not None and fixed[at][1] < i: out.append(ws[fixed[at][1]]); slots.append(base + fixed[at][1]); at += 1
+            if found is None: break
+            began = len(out); own = " ".join(w["text"] for w in ws[i:j])
+            if chosen[q] == own: out += ws[i:j]; slots += range(base + i, base + j); at += j - i
+            else:                                             # new words share the place's time by their length
+                new = chosen[q].split(); at += len(new); a, b = place_time(heard, n, i, j); b = max(a, b); size = sum(map(len, new)); gone = 0
+                if i == j and new: b = min(b, a + round(fps * size / 12)) if i == len(ws) else b; a = max(a, b - round(fps * size / 12))      # not spread over a long silence
+                for m, t in enumerate(new):
+                    s = a + (b - a) * gone // size; gone += len(t)
+                    out.append({"text": t, "start": s, "end": a + (b - a) * gone // size, "p": 1.0, "phrase": n})
+                    slots.append(base + i + m * (j - i) // len(new) if i < j else base + i if i < len(ws) else base + i - 1 if ws else None)
+            if answers.get((n, i)) == "?": asked.append((began, len(out), (n, i, j, found)))
+        base += len(ws)
+    return out, slots, asked
+
+def fix(folder, file, names):
+    """Writes the corrected captions beside the old ones. Nothing in the kit is changed."""
+    kit, heard = check_file(folder); places = find_places(heard); text = file.read_text(); key_line, _, rest = text.lstrip().partition("\n")
+    if key_line.strip() != f"places: {places_key(places)}": raise SystemExit(f"The first line of the answers must be the first line of places.txt now: places: {places_key(places)}")
+    try: answers = read_answers(rest); words, slots, asked = corrected(heard, places, answers, [x.strip() for x in names.split(",") if x.strip()])
+    except ValueError as e: raise SystemExit(f"Nothing was written. {e}")
+    fps, keep = F(kit["fps"]), [tuple(k) for k in kit["keep"]]; clock = lambda f: f"{int(f / fps) // 60}:{float(f / fps) % 60:05.2f}"
+    takes, empty = {}, []
+    for name, (a, b) in kit["takes"].items():
+        mine = [k for k, s in enumerate(slots) if s is not None and a <= s <= b]
+        if mine: takes[name] = (mine[0], mine[-1])
+        else: empty.append(name)
+    checks, lines, made = [], [], folder/"ask"
+    if asked: made.mkdir(exist_ok=True)
+    for a, b, (n, i, j, found) in asked:
+        now = " ".join(w["text"] for w in words[a:b]); other = " / ".join(t or "nothing" for t in found if t != now)
+        if words: k = min(a, len(words) - 1); checks.append((k, max(k, b - 1), other))
+        x, y = place_time(heard, n, i, j); lo = max(0, x / fps - F(3, 2)); sound = made/f"{n}.{i}.wav"
+        run("ffmpeg", "-v", "error", "-y", "-ss", float(lo), "-t", float((max(x, y) / fps) + F(3, 2) - lo), "-i", the_copy(folder), "-vn", "-ac", "1", sound)
+        lines.append(f"{n}.{i} at {clock(new_time(x, keep))} in the cut ({clock(x)} in the clip): {now or 'nothing'}   (or: {other})   ask/{sound.name}")
+    (folder/"fixed.json").write_text(json.dumps({**kit, "words": words, "takes": takes, "checks": checks, "from": hashlib.sha256((folder/"takes.json").read_bytes()).hexdigest()}))
+    (folder/"captions-fixed.srt").write_text(srt(captions(words, keep, fps), fps))
+    if lines: (folder/"ask.txt").write_text("\n".join(lines) + "\n")
+    else: (folder/"ask.txt").unlink(missing_ok=True)
+    print(f"Made {folder/'captions-fixed.srt'}. --use now takes its words from this pass.")
+    for name in empty: print(f"Take {name} has no words left, so it cannot be chosen.")
+    for line in lines: print(f"ASK: {line}")
 
 # --- notes ---
 def build(clip, script, out, names=""):
@@ -417,7 +810,13 @@ Needs a person:
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("clip", type=Path); p.add_argument("--script", type=Path); p.add_argument("--names", default=""); p.add_argument("--out", type=Path); p.add_argument("--use", nargs="+", metavar="TAKE")
+    p.add_argument("--check", action="store_true"); p.add_argument("--again", nargs="+", metavar="PLACE"); p.add_argument("--fix", type=Path, metavar="ANSWERS")
     a = p.parse_args(); clip = a.clip.expanduser().resolve()
+    if a.check + bool(a.again) + bool(a.fix) + bool(a.use) > 1: p.error("choose one of --check, --again, --fix and --use")
+    if a.check or a.again or a.fix:
+        if not clip.is_dir() or a.script or a.out: p.error("--check, --again and --fix need the kit folder, and no --script or --out")
+        if a.fix and not a.fix.expanduser().is_file(): p.error(f"there is no {a.fix}")
+        return check(clip, a.names) if a.check else again(clip, a.again, a.names) if a.again else fix(clip, a.fix.expanduser(), a.names)
     if a.use:
         if not clip.is_dir() or a.script or a.names or a.out: p.error("--use needs the kit folder, and no --script, --names or --out")
         return choose(clip, a.use)

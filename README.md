@@ -41,6 +41,30 @@ names that are really said: a name that is not said can be written in by mistake
 Do not move the folder before importing, as the timeline holds the full path to the MP4. When a chosen take has to be cut
 out of unbroken speech, the tool prints CHECK BY EAR with the time.
 
+## Correct the captions
+
+An optional second pass. More speech models listen, the tool lists every place they disagree, and a person or an AI assistant
+picks the reading that makes sense. It needs more free downloads, 2.3 GB in all. Leave any out and it uses the ones it finds.
+
+    cd ~/Models/whisper
+    curl -L -O https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin
+    curl -L -O https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.en-q5_0.bin
+    curl -L -o parakeet-v3-q8.bin https://huggingface.co/ggml-org/parakeet-GGUF/resolve/main/ggml-parakeet-tdt-0.6b-v3-q8_0.bin
+
+- `parakeet-v3-q8.bin` is read by the `parakeet-cli` program from whisper.cpp.
+- `apple`, Apple's own speech recogniser on a recent macOS. Build it from the roughcut folder with
+  `swiftc -O -parse-as-library apple-listen.swift -o ~/Models/whisper/apple`.
+
+Then:
+
+    ./roughcut clip-rough --check             # lists doubtful places in places.txt, the suggested reading starred
+    ./roughcut clip-rough --again 7.23 9.4-6  # listens to those words again, wider and slower
+    ./roughcut clip-rough --fix answers.txt   # writes captions-fixed.srt, and --use then takes its words from there
+
+answers.txt starts with the first line of places.txt. Each line after that is a place and its answer, such as `7.23: program`.
+Write `=` to keep the words, `-` for nothing said, or `?` to get a sound snippet to listen to. An answer must be something a
+model heard there, or one of `--names`, so nothing can be invented. Places left out take the starred reading.
+
 ## What was checked
 
 **Proven in Lean** ([proofs/RoughCut.lean](proofs/RoughCut.lean)), for a model of the timing rules: moving from clip time to
@@ -49,24 +73,41 @@ speed. Words come in order and none overlaps the next, whatever times the speech
 accepted has sections in order that do not overlap. Captions stay inside the cut and do not overlap, also after chosen
 takes are joined.
 
-**Tested:** the real code agrees with the model on thousands of random cuts. Four clips at different frame rates, one of
+**Proven in Lean** ([proofs/Fix.lean](proofs/Fix.lean)), for a model of the correction pass: words outside the changed places stay
+the same and in order, every new word was heard by a model or given as a name, and a bad answer stops the whole pass.
+
+**Tested:** the real code agrees with both models on thousands of random cases. Four clips at different frame rates, one of
 them uneven, were cut within a frame of an answer worked out by hand. A short computer-voiced recording kept its
-words in the right place, and any word heard wrong was on the list to check.
+words in the right place, and any word heard wrong was on the list to check. Captions are split so that the shortest one is
+up as long as it can be, checked against every other way to split 3,000 random sentences.
 
-**Measured once** (December 2026, on an M5 Mac), on about 9.5 minutes of three openly licensed English videos, against
-the videos' own subtitles. Claude corrected those from the text and by comparing speech models; no person checked them by
-ear. 0.9% of words were wrong, where the smaller model alone got 3.3% wrong. The list to check
-held 43 of 1,426 words and 9 of the 11 wrong ones. It misses a word both models get wrong, usually a name, and it cannot
-show a word both left out. On 18 computer-voiced sentences with known times, 94% of words started within 0.15 seconds
-of the truth. The timing rule was tuned on those same sentences, so expect a little less. Listening took about 42 seconds
-for all 9.5 minutes.
+**Measured, captions without the correction pass** (December 2026, on an M5 Mac), on about 9.5 minutes of three openly licensed
+English videos, against subtitles that Claude corrected from the text: 0.9% of words wrong. The timing rule put 94% of words
+within 0.15 seconds of the truth on the same computer-voiced sentences it was tuned on, so expect a little less.
 
-**Not checked by the tests:** the import into Resolve, real voices in noisy rooms, and whether the suggested take is the
-best performance. Nothing checks how wide a caption is on screen, and a cut inside unbroken speech is only warned about.
-Both models can mishear the same word, so names still deserve a look.
+**Measured, captions with the correction pass,** on four other recordings of harder speech that were not used for tuning. Claude gave
+the answers, and they were frozen before the human transcripts were opened:
 
-    python3 test_roughcut.py         # about a minute; needs Lean 4 in ~/.elan/bin
+| Speech | Words | Wrong before | Wrong after |
+|---|---|---|---|
+| One fast presenter | 1,271 | 61 | 53 |
+| One speaker | 734 | 38 | 33 |
+| A game photo mode overview | 656 | 24 | 19 |
+| Casual chat between two people | 910 | 122 | 76 |
+| All | 3,571 | 245 (6.9%) | 181 (5.1%) |
+
+These counts are strict. They include spelling differences and places where the transcript tidied up what was said, so the
+true number is lower, but nobody has listened to find out by how much. The pass also made 27 right words wrong. In the chat it kept more
+"um" and repeated words than before, 63 against 43. So it helps, and it does not make captions free of mistakes. It cannot list a word that every
+model hears the same wrong way, which happens most with names and small words. It adds about 65 to 110 seconds of listening per minute of speech.
+
+**Not checked:** the correction pass on a clip with a script, real voices in noisy rooms, and whether the suggested take is the
+best performance. Nobody checked any of the accuracy numbers by ear. Nothing checks how wide a caption is on screen, and a cut inside
+unbroken speech is only warned about. Read the captions against the sound before you publish.
+
+    python3 test_roughcut.py         # a few minutes; needs Lean 4 in ~/.elan/bin
     lean proofs/RoughCut.lean
+    lean proofs/Fix.lean
 
 ## Licence
 
