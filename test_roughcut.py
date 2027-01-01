@@ -447,6 +447,27 @@ def test_guard():
     assert model == [x.strip() for x in real] and 1000 < real.count("stop") < 15000
     print("PASS guard - proof has no gaps, 20,000 random cases the same as the Lean model,", real.count("stop"), "of them stopped")
 
+def test_suggested_takes():
+    """False starts, worked out by hand. The line has 8 words, so leaving out 2 is a quarter (kept) and 3 is more (only part of it)."""
+    fps, line = F(30), "we built a robot that folds your laundry"; full = line.split()
+    def say(*tries):
+        ws, at = [], 0
+        for n, t in enumerate(tries):
+            for w in t.split(): ws.append({"text": w, "start": at, "end": at + 8, "p": .9, "phrase": n}); at += 10
+            at += 60
+        takes = rc.find_takes(ws, [line], fps)[0][0]
+        return [t["text"] for t in takes], [t["text"] for t in rc.suggested(takes)]
+    six, five = " ".join(full[:6]), " ".join(full[:5])
+    every, got = say(five, line); assert sorted(every) == sorted([five, line]) and got == [line], (every, got)              # the false start is listed, not suggested
+    every, got = say(six, line); assert got == [line, six], got                                                              # exactly a quarter missing still counts
+    every, got = say(five); assert got == [five], got                                                                        # all there is
+    rng = random.Random(8)
+    for _ in range(3000):
+        takes = [{"line": (n := rng.randint(1, 20)), "missed": rng.randint(0, n), "extra": rng.randint(0, 3), "id": k} for k in range(rng.randint(0, 5))]
+        takes.sort(key=lambda t: t["missed"] + t["extra"]); got = rc.suggested(takes); whole = [t for t in takes if t["missed"] / t["line"] <= .25]
+        assert bool(got) == bool(takes) and len(got) <= 3 and (not whole or all(t in whole for t in got)) and len(got) >= min(2, len(whole))
+    print("PASS suggested takes - a false start is not suggested next to a whole take; 3,000 random sets")
+
 def test_suggest():
     """Changes only on clear evidence. Expected scores are added up here in exact fractions."""
     Q = lambda x: F(str(x)); W = dict(L=".459", A=".592", M=".268", P="1.176", t=".16", l=".407", a=".737")
@@ -536,4 +557,4 @@ def test_pass():
     print("PASS whole pass - check, hear again, four bad answer files refused, fix, ask with a snippet, chosen takes use the fixed words, first kit unchanged")
 
 if __name__ == "__main__":
-    test_split(); test_numbers(); test_compare(); test_places(); test_guard(); test_suggest(); test_page(); test_corrected(); test_pass(); test_map(); test_steps_match_lean(); test_choose(); test_cuts(); planted(); random_captions(); test_plain(); test_word_times(); test_differences(); test_speech(); test_full(); test_failures()
+    test_split(); test_numbers(); test_compare(); test_places(); test_guard(); test_suggested_takes(); test_suggest(); test_page(); test_corrected(); test_pass(); test_map(); test_steps_match_lean(); test_choose(); test_cuts(); planted(); random_captions(); test_plain(); test_word_times(); test_differences(); test_speech(); test_full(); test_failures()

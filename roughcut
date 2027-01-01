@@ -250,13 +250,18 @@ def find_takes(words, lines, fps):
         a, b = owner[first], owner[last]; ws = words[a:b + 1]; used |= set(range(a, b + 1))
         pause = max([(y["start"] - x["end"]) / fps for x, y in zip(ws, ws[1:])], default=0)
         out[n].append({"first": a, "last": b, "start": ws[0]["start"], "end": ws[-1]["end"], "text": " ".join(w["text"] for w in ws),
-                       "missed": len(script[n]) - right, "extra": last - first + 1 - right, "pause": float(pause), "p": sum(w["p"] for w in ws) / len(ws)})
+                       "line": len(script[n]), "missed": len(script[n]) - right, "extra": last - first + 1 - right, "pause": float(pause), "p": sum(w["p"] for w in ws) / len(ws)})
     for takes in out.values():                            # fewest wrong words, shortest stall, clearest, latest
         takes.sort(key=lambda t: (t["missed"] + t["extra"], round(t["pause"] * 2), -round(t["p"], 1), -t["start"]))
     return out, [w for i, w in enumerate(words) if i not in used]
 
+def partial(t):
+    """It leaves out more than a quarter of the line, so it is most likely a false start."""
+    return 4 * t["missed"] > t["line"]
+
 def suggested(takes):
-    """The best 2, and a third if it is as clean as the second."""
+    """The best 2, and a third if it is as clean as the second. A take that is only part of the line counts only when every take is."""
+    takes = [t for t in takes if not partial(t)] or takes
     wrong = [t["missed"] + t["extra"] for t in takes]
     return takes[:3] if len(takes) > 2 and wrong[2] <= wrong[1] else takes[:2]
 
@@ -816,7 +821,7 @@ def build(clip, script, out, names=""):
         pick = suggested(takes[n])
         for k, t in enumerate(takes[n]):
             about = [f"{x} {t[x]}" for x in ("missed", "extra") if t[x]] + ([f"{t['pause']:.1f} s pause"] if t["pause"] >= 1 else [])
-            page.append(f"- {label(n, k)} {'SUGGESTED ' if t in pick else ''}{span(t['start'], t['end'])}: {t['text']} [{', '.join(about) or 'word for word'}]")
+            page.append(f"- {label(n, k)} {'SUGGESTED ' if t in pick else 'PARTIAL ' if partial(t) else ''}{span(t['start'], t['end'])}: {t['text']} [{', '.join(about) or 'word for word'}]")
         page += [] if takes[n] else ["- NO TAKE FOUND"]
         page.append("")
     if other:
