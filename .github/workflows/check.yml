@@ -24,4 +24,4 @@ jobs:
           mkdir -p ~/Models/whisper && cd ~/Models/whisper
           curl -sSfL -O https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
           curl -sSfL -O https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin
-      - run: python3 test_roughcut.py
+      - run: python3 -u test_roughcut.py   # -u: each result shows as it happens
