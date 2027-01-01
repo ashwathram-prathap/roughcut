@@ -36,7 +36,12 @@ def needs(*what):
         run.__name__, run.__doc__ = test.__name__, test.__doc__; return run
     return wrap
 
-def sh(*a, text=True, **k): return subprocess.run([str(x) for x in a], capture_output=True, text=text, **k)
+def sh(*a, text=True, **k):
+    """No command here should take long. One that hangs fails with its name and what it had printed, instead of holding the run."""
+    try: return subprocess.run([str(x) for x in a], capture_output=True, text=text, **{"timeout": 900, **k})
+    except subprocess.TimeoutExpired as e:
+        said = e.stderr or e.stdout or ""; said = said if isinstance(said, str) else said.decode(errors="replace")
+        raise AssertionError(f"still running after {e.timeout} s: {' '.join(str(x) for x in a)}\n{said[-2000:]}")
 def ff(*a): r = sh("ffmpeg", "-v", "error", "-y", *a); assert r.returncode == 0, r.stderr
 def digest(p): return hashlib.sha256(p.read_bytes()).hexdigest()
 def sections(folder, fps):
